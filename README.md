@@ -57,6 +57,42 @@ make build
 # binary at ./dist/agentgated
 ```
 
+## Try it in a minute
+
+No root, no port 53, no config file to write — `make demo` builds an image,
+runs agentgated unprivileged in Docker on high ports with a toy allowlist
+(`api.anthropic.com`, plus `one.one.one.one` on purpose), and exercises it:
+
+```bash
+make demo
+```
+
+```
+=== DNS: api.anthropic.com (allow-listed) ===
+160.79.104.10
+
+=== DNS: evil.example (not allow-listed -> NXDOMAIN) ===
+;; ->>HEADER<<- opcode: QUERY, status: NXDOMAIN, id: 54466
+
+=== CONNECT: api.anthropic.com (allow-listed) ===
+< HTTP/1.1 200 Connection Established
+
+=== CONNECT: one.one.one.one (allow-listed, but a known DoH resolver -> hard-blocked) ===
+< HTTP/1.1 403 Forbidden
+
+=== CONNECT: evil.example (not allow-listed) ===
+< HTTP/1.1 403 Forbidden
+```
+
+That middle CONNECT result is the point of `connect_denylist_file`:
+`one.one.one.one` is in the demo's allowlist, but it's also a public
+DNS-over-HTTPS resolver on the shipped denylist, so it's blocked anyway —
+an allowed hostname can't be used as a DoH tunnel to resolve (and
+exfiltrate through) names this proxy never sees. See
+[demo/](demo/) for the compose file and config, and
+[Security model and known limitations](#security-model-and-known-limitations)
+for what this does and doesn't close off.
+
 ## Releases
 
 Tagged versions (`vX.Y.Z`) are built automatically by
@@ -261,6 +297,46 @@ hostnames meaningfully shrinks what an agent can reach, but a hostname
 allow list alone doesn't guarantee no data can leave through an allowed
 destination — only that the destination is one you chose to trust, on the
 port and address you meant to trust it on.
+
+## Hardening history
+
+Five rounds of review since the CONNECT proxy landed, each closing a real
+bypass rather than a hypothetical one — kept here instead of buried in
+commit messages, because for a security tool "here's what we found and
+fixed" is signal, not noise:
+
+1. **Raw-IP CONNECT bypass.** An agent that already had a destination IP
+   (no hostname, no DNS lookup) could skip the deny list entirely, since a
+   deny list holds hostnames and an IP essentially never matches one. Fixed
+   by requiring a raw IP literal to be explicitly allow-listed in every
+   mode except `none`.
+2. **DoH/DoT tunneling through an allowed host.** A permitted CONNECT
+   tunnel is relayed byte-blind, so an allow-listed hostname was reachable
+   on any port — including a DNS-over-TLS resolver — letting an agent
+   tunnel arbitrary DNS queries completely outside this proxy's own
+   filtering. Fixed with `connect_allowed_ports` (443-only by default) and
+   `connect_denylist_file`, a hard override seeded with known public
+   DoH/DoT resolver hostnames.
+3. **SSRF to internal addresses, and unbounded tunnels.** An allowed (or
+   later DNS-rebound) hostname could still be dialed straight through to
+   something like the cloud metadata endpoint `169.254.169.254`, and an
+   open tunnel had no lifetime limit. Fixed with `connect_block_private_ips`
+   (resolves once and dials that exact address, so a rebind between check
+   and dial can't slip through) plus `connect_idle_timeout` /
+   `connect_max_duration`.
+4. **A resolution-error fallback that bypassed the private-IP guard, a
+   missing CGNAT range, and an inverted default.** If agentgated's own DNS
+   lookup errored, it fell through to the dialer's unvalidated resolution —
+   now a failed lookup blocks instead. The private-IP check also missed
+   shared/carrier-grade-NAT space (`100.64.0.0/10`, notably used by
+   Tailscale); added. And `filter_mode`'s default was the permissive
+   deny-list mode despite the name suggesting otherwise — flipped so an
+   unconfigured deployment fails closed.
+5. **IPv6 addresses smuggling a disallowed IPv4 address.** 6to4, NAT64, and
+   Teredo addresses can each carry an arbitrary IPv4 address — private,
+   CGNAT, loopback — encoded in their low bits behind what otherwise looks
+   like ordinary global-unicast IPv6. The private-IP guard now unwraps and
+   validates the embedded address for all three.
 
 ## Origins
 

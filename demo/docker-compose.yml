@@ -1,0 +1,14 @@
+services:
+  agentgated:
+    build:
+      context: ..
+      dockerfile: demo/Dockerfile
+    command: ["-config", "/etc/agentgated/agentgated.yaml"]
+    ports:
+      - "1053:1053/udp"
+      - "1053:1053/tcp"
+      - "1080:1080/tcp"
+    volumes:
+      - ./agentgated.demo.yaml:/etc/agentgated/agentgated.yaml:ro
+      - ./allowlist.txt:/etc/agentgated/allowlist.txt:ro
+      - ../configs/connect-denylist.txt.example:/etc/agentgated/connect-denylist.txt:ro

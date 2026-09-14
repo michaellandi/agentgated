@@ -1,0 +1,5 @@
+# Toy allowlist for `make demo`. api.anthropic.com is a stand-in for "a
+# host this agent legitimately needs"; one.one.one.one is here on purpose,
+# to show that connect_denylist_file overrides even an allow-listed host.
+api.anthropic.com
+one.one.one.one

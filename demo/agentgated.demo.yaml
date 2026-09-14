@@ -1,0 +1,18 @@
+# Config for `make demo`. High ports and a toy allowlist so the whole
+# thing runs unprivileged in a container — see README.md for a real
+# deployment's config (root/systemd, port 53, a populated allowlist).
+
+dns_listen: ":1053"
+dns_upstream: "1.1.1.1:53"
+connect_listen: ":1080"
+
+filter_mode: allow
+allowlist_file: /etc/agentgated/allowlist.txt
+denylist_file: ""
+
+# Deliberately includes one.one.one.one — a DoH resolver on the shipped
+# connect_denylist_file below — to demonstrate that the hard-override
+# denylist blocks it as a CONNECT target even though it's allow-listed.
+connect_denylist_file: /etc/agentgated/connect-denylist.txt
+connect_allowed_ports: ["443"]
+connect_block_private_ips: true
