@@ -105,6 +105,25 @@ func (l *List) Len() int {
 	return len(l.entries)
 }
 
+// Reload re-reads path and atomically replaces l's entries in place, so
+// callers holding a pointer to l (a Filter, a connectproxy denylist, ...)
+// see the update without being handed a new *List. Used to pick up edits to
+// a static list file without restarting the daemon — e.g. from a SIGHUP
+// handler, mirroring `squid -k reconfigure`. If path can't be read or
+// parsed, l is left unchanged and the error is returned, so a bad edit
+// (a mid-write truncation, a typo'd path) can't blank out a working list
+// from under live traffic.
+func (l *List) Reload(path string) error {
+	fresh, err := LoadList(path)
+	if err != nil {
+		return err
+	}
+	l.mu.Lock()
+	l.entries = fresh.entries
+	l.mu.Unlock()
+	return nil
+}
+
 // Filter evaluates query names against the configured mode and lists.
 type Filter struct {
 	Mode      Mode

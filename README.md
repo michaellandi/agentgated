@@ -158,10 +158,16 @@ options:
 | `policy_refresh_interval` | `5m` | How often a resolved policy URL is re-fetched |
 | `policy_fetch_timeout` | `10s` | Timeout for a single policy fetch |
 
-Restart the daemon after changing config, `allowlist_file`, or
-`denylist_file` — those are read once at startup. Lists resolved via
+Restart the daemon after changing any other config field — those are read
+once at startup. `allowlist_file`, `denylist_file`, and
+`connect_denylist_file` can instead be reloaded live: send the process
+`SIGHUP` (`systemctl reload agentgated`, or `kill -HUP <pid>`) and each is
+re-read from disk and swapped in, without dropping in-flight DNS/CONNECT
+traffic — mirroring `squid -k reconfigure`. A file that fails to read or
+parse is skipped, leaving the previous list in place; check the log for a
+`reload failed` line. Lists resolved via
 `allowlist_url_template`/`denylist_url_template` refresh themselves on
-`policy_refresh_interval` without a restart.
+`policy_refresh_interval` without a restart or a signal.
 
 ## Multi-tenant policy resolution
 

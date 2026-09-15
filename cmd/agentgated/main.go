@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/miekg/dns"
 
@@ -106,6 +108,8 @@ func run(configPath string, logger *slog.Logger) error {
 		"multi_tenant", cfg.AllowListURLTemplate != "" || cfg.DenyListURLTemplate != "",
 	)
 
+	go reloadOnSIGHUP(cfg, allowList, denyList, connectDenyList, logger)
+
 	handler := dns.HandlerFunc(p.ServeDNS)
 	udpServer := &dns.Server{Addr: cfg.DNSListen, Net: "udp", Handler: handler}
 	tcpServer := &dns.Server{Addr: cfg.DNSListen, Net: "tcp", Handler: handler}
@@ -118,6 +122,31 @@ func run(configPath string, logger *slog.Logger) error {
 	}
 
 	return <-errCh
+}
+
+// reloadOnSIGHUP re-reads allowlist_file, denylist_file, and
+// connect_denylist_file from disk each time the process receives SIGHUP,
+// swapping each List's contents in place (see filter.List.Reload) —
+// mirroring `squid -k reconfigure`, so an admin who adds domains often
+// doesn't have to restart the daemon (and drop in-flight DNS/CONNECT
+// traffic) just to pick up an allowlist edit. Runs for the life of the
+// process.
+func reloadOnSIGHUP(cfg config.Config, allowList, denyList, connectDenyList *filter.List, logger *slog.Logger) {
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGHUP)
+	for range sigCh {
+		reloadList("allowlist_file", cfg.AllowListFile, allowList, logger)
+		reloadList("denylist_file", cfg.DenyListFile, denyList, logger)
+		reloadList("connect_denylist_file", cfg.ConnectDenyListFile, connectDenyList, logger)
+	}
+}
+
+func reloadList(name, path string, l *filter.List, logger *slog.Logger) {
+	if err := l.Reload(path); err != nil {
+		logger.Error("reload failed, keeping previous list", "list", name, "path", path, "error", err)
+		return
+	}
+	logger.Info("reloaded list", "list", name, "path", path, "entries", l.Len())
 }
 
 // buildResolver returns a StaticResolver using fallback directly when

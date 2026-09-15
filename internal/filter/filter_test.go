@@ -122,6 +122,65 @@ func TestLoadListMissingFile(t *testing.T) {
 	}
 }
 
+func TestListReloadPicksUpChanges(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "list.txt")
+	if err := os.WriteFile(path, []byte("example.com\n"), 0o644); err != nil {
+		t.Fatalf("write list: %v", err)
+	}
+	l, err := LoadList(path)
+	if err != nil {
+		t.Fatalf("LoadList: %v", err)
+	}
+	if !l.Contains("example.com") || l.Contains("other.com") {
+		t.Fatalf("unexpected initial state: Len=%d", l.Len())
+	}
+
+	if err := os.WriteFile(path, []byte("other.com\n"), 0o644); err != nil {
+		t.Fatalf("rewrite list: %v", err)
+	}
+	if err := l.Reload(path); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+
+	// Same *List pointer must reflect the new contents in place — callers
+	// elsewhere (a Filter, a connectproxy denylist) hold this pointer and
+	// never get a replacement one.
+	if l.Contains("example.com") {
+		t.Error(`Contains("example.com") = true after reload, want false`)
+	}
+	if !l.Contains("other.com") {
+		t.Error(`Contains("other.com") = false after reload, want true`)
+	}
+	if l.Len() != 1 {
+		t.Errorf("Len() = %d, want 1", l.Len())
+	}
+}
+
+func TestListReloadOnErrorKeepsPreviousContents(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "list.txt")
+	if err := os.WriteFile(path, []byte("example.com\n"), 0o644); err != nil {
+		t.Fatalf("write list: %v", err)
+	}
+	l, err := LoadList(path)
+	if err != nil {
+		t.Fatalf("LoadList: %v", err)
+	}
+
+	missing := filepath.Join(t.TempDir(), "does-not-exist.txt")
+	if err := l.Reload(missing); err == nil {
+		t.Fatal("Reload on a missing file: got nil error, want non-nil")
+	}
+
+	// A failed reload (bad path, truncated/unparsable file) must not blank
+	// out a working list out from under live traffic.
+	if !l.Contains("example.com") {
+		t.Error(`Contains("example.com") = false after failed reload, want true (previous contents preserved)`)
+	}
+	if l.Len() != 1 {
+		t.Errorf("Len() = %d after failed reload, want 1", l.Len())
+	}
+}
+
 func TestFilterEvaluate(t *testing.T) {
 	allowList := loadListFromContent(t, "good.example.com\n")
 	denyList := loadListFromContent(t, "bad.example.com\n")
