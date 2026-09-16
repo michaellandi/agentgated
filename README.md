@@ -30,7 +30,8 @@ through "harmless" DNS lookups or HTTP requests.
   address (loopback, link-local/cloud-metadata, private, or shared/CGNAT
   space), and bounds how long any tunnel can stay open
 - Static allow list or deny list filtering by hostname (suffix-matched, so an
-  entry also covers its subdomains), shared by both proxies
+  entry also covers its subdomains), shared by both proxies — reloadable
+  live on `SIGHUP`, no restart needed
 - Optional multi-tenant mode: resolve each request's allow/deny list from a
   URL template (e.g. keyed by client IP), fetched and refreshed in the
   background with fail-safe fallback to the last-known-good list
@@ -129,6 +130,76 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now agentgated
 ```
 
+agentgated only filters traffic that's actually sent to it — installing and
+running it doesn't, by itself, stop an agent from resolving DNS against
+`8.8.8.8` directly or opening a raw TCP connection to `443` on its own. See
+[Enforcing egress through agentgated](#enforcing-egress-through-agentgated)
+to close those off.
+
+## Enforcing egress through agentgated
+
+agentgated is a filter, not a firewall — it only sees traffic that's routed
+or configured to reach it. Getting real value out of it means making it the
+*only* way out, not just *a* way out available alongside the agent's normal
+network access. That's two separate things:
+
+1. **Point the agent at agentgated.** Set the agent's DNS resolver to
+   agentgated's `dns_listen` address (e.g. `nameserver 127.0.0.1` in
+   `/etc/resolv.conf`, or the container/sandbox runtime's equivalent), and
+   set `HTTP_PROXY`/`HTTPS_PROXY` (and lowercase `http_proxy`/`https_proxy`,
+   since not every tool checks both) to agentgated's `connect_listen`
+   address, e.g. `http://127.0.0.1:3128`.
+2. **Block everything that skips step 1.** An agent (or a library it uses)
+   that hardcodes a resolver, ignores proxy env vars, or is simply
+   misconfigured otherwise reaches the network directly, bypassing
+   agentgated entirely. Step 1 alone is advisory; step 2 is what actually
+   enforces it.
+
+The rest of this section is a worked example of step 2 on Linux with
+`iptables`, for the common case of running the agent as its own unprivileged
+user (`agent`) on the same host as agentgated. Adjust the interface/uid
+matching for your topology (a container's network namespace, a dedicated
+veth, `nftables`, a cloud egress security group, ...) — the three rules
+below are the part that doesn't change: force DNS to agentgated regardless
+of what resolver is asked for, allow the agent to reach agentgated's own
+CONNECT port, and default-deny everything else that user can send.
+
+```bash
+AGENT_UID=$(id -u agent)          # the user your agent process runs as
+CONNECT_PORT=3128                 # agentgated's connect_listen port
+
+# 1. Force DNS through agentgated regardless of what server the agent asks
+#    for, so a hardcoded resolver (e.g. an agent or library that queries
+#    8.8.8.8 directly instead of respecting /etc/resolv.conf) still goes
+#    through the filter rather than around it.
+iptables -t nat -A OUTPUT -m owner --uid-owner "$AGENT_UID" -p udp --dport 53 -j REDIRECT --to-ports 53
+iptables -t nat -A OUTPUT -m owner --uid-owner "$AGENT_UID" -p tcp --dport 53 -j REDIRECT --to-ports 53
+
+# 2. Let the agent reach agentgated's CONNECT proxy (and the address DNS
+#    above now redirects to) — this must come before rule 3's catch-all.
+iptables -A OUTPUT -m owner --uid-owner "$AGENT_UID" -p tcp --dport "$CONNECT_PORT" -d 127.0.0.1 -j ACCEPT
+iptables -A OUTPUT -m owner --uid-owner "$AGENT_UID" -p udp --dport 53 -d 127.0.0.1 -j ACCEPT
+iptables -A OUTPUT -m owner --uid-owner "$AGENT_UID" -p tcp --dport 53 -d 127.0.0.1 -j ACCEPT
+
+# 3. Reject everything else this user sends outbound — a direct connection
+#    to 443, a DNS query to some other resolver that rule 1 didn't catch,
+#    anything. Without this rule, steps above are just a suggestion an
+#    agent that ignores its proxy/DNS config can freely ignore.
+iptables -A OUTPUT -m owner --uid-owner "$AGENT_UID" -j REJECT
+```
+
+agentgated itself must run as a *different* user (or the rules above would
+also block its own outbound DNS/CONNECT traffic to the real upstream) —
+`sudo systemctl enable --now agentgated` above already runs it as `root` via
+`AmbientCapabilities=CAP_NET_BIND_SERVICE`, which is unaffected by rules
+scoped to `$AGENT_UID`.
+
+In a container-per-agent setup, the same three rules apply to the
+container's network namespace instead of a uid — `-m owner --uid-owner`
+becomes unnecessary since the whole namespace's egress is what's being
+restricted, and agentgated typically runs as a sidecar reachable at a fixed
+address on a shared Docker network rather than `127.0.0.1`.
+
 ## Configuration
 
 Configuration is read from the path given by `-config` (default
@@ -150,6 +221,8 @@ options:
 | `connect_listen` | *(empty)* | Address for the HTTP CONNECT proxy, e.g. `:3128`; empty disables it |
 | `connect_allowed_ports` | `["443"]` | Ports a CONNECT target may use; empty means unrestricted |
 | `connect_denylist_file` | `/etc/agentgated/connect-denylist.txt` | Hostnames a CONNECT target is always blocked against, regardless of `filter_mode` or any allow list — see [Security model and known limitations](#security-model-and-known-limitations) |
+| `connect_denylist_resolve_ips` | `true` | Also resolve `connect_denylist_file`'s hostnames to IPs and block a CONNECT target matching one directly — closes the raw-IP form of the same bypass the hostname list blocks by name |
+| `connect_denylist_ip_refresh_interval` | `10m` | How often `connect_denylist_resolve_ips` re-resolves; independent of when the file itself is reloaded |
 | `connect_block_private_ips` | `true` | Reject a CONNECT target resolving to a loopback/link-local/private/unspecified address, regardless of policy |
 | `connect_idle_timeout` | `5m` | Close a CONNECT tunnel after this long with no data in either direction; `0` disables it |
 | `connect_max_duration` | `1h` | Close a CONNECT tunnel after this long regardless of activity; `0` disables it |
@@ -158,14 +231,25 @@ options:
 | `policy_refresh_interval` | `5m` | How often a resolved policy URL is re-fetched |
 | `policy_fetch_timeout` | `10s` | Timeout for a single policy fetch |
 
-Restart the daemon after changing any other config field — those are read
-once at startup. `allowlist_file`, `denylist_file`, and
-`connect_denylist_file` can instead be reloaded live: send the process
-`SIGHUP` (`systemctl reload agentgated`, or `kill -HUP <pid>`) and each is
-re-read from disk and swapped in, without dropping in-flight DNS/CONNECT
-traffic — mirroring `squid -k reconfigure`. A file that fails to read or
-parse is skipped, leaving the previous list in place; check the log for a
-`reload failed` line. Lists resolved via
+Restart the daemon after changing any other config field (`filter_mode`,
+a listen address, `connect_allowed_ports`, ...) — those are read once at
+startup. `allowlist_file`, `denylist_file`, and `connect_denylist_file` can
+instead be reloaded live: send the process `SIGHUP` and each is re-read
+from disk and swapped in, without dropping in-flight DNS/CONNECT traffic —
+mirroring `squid -k reconfigure`. A file that fails to read is skipped,
+leaving the previous list in place, and logged as `reload failed`
+(a successful one logs `reloaded list`).
+
+`kill -HUP` on its own can't tell you which of those happened — sending a
+signal always succeeds regardless of what the daemon does with it. Check
+first with `agentgated -config /etc/agentgated/agentgated.yaml -validate`,
+which loads the config and every list file it references and exits nonzero
+if any of them won't load, without touching the running daemon. Chaining
+the two — `agentgated -validate && kill -HUP <pid>` — mirrors `squid -k
+parse && reconfigure`: a botched edit fails the reload command itself
+instead of only showing up in the log afterward. `systemctl reload
+agentgated` already does this (see `ExecReload` in
+[`init/agentgated.service`](init/agentgated.service)). Lists resolved via
 `allowlist_url_template`/`denylist_url_template` refresh themselves on
 `policy_refresh_interval` without a restart or a signal.
 
@@ -257,7 +341,14 @@ policy (see the `connect_*` options above):
   443 those are otherwise indistinguishable from ordinary HTTPS traffic —
   letting an allowed tunnel become a channel for resolving (and exfiltrating
   data through) arbitrary domains entirely outside agentgated's own DNS
-  filtering.
+  filtering. A hostname-only list stops a CONNECT given by name but not the
+  same target given by its raw IP — a well-known DoH resolver's address
+  needs no lookup to find — so `connect_denylist_resolve_ips` (default
+  `true`) additionally resolves every listed hostname and blocks a match on
+  the address too, refreshed on `connect_denylist_ip_refresh_interval`
+  independent of the file itself. Neither form makes the list exhaustive —
+  a resolver that was never added can't be blocked by name or by address —
+  only that whatever *is* listed is blocked either way it's reached.
 - **Private/internal-address blocking.** `connect_block_private_ips`
   (default `true`) rejects a target resolving to a loopback, link-local
   (including a cloud metadata endpoint like `169.254.169.254`), private,
@@ -280,7 +371,9 @@ policy (see the `connect_*` options above):
 
 What it does not (yet) guarantee, even with every other egress path from
 the network blocked and *all* traffic forced through agentgated's own
-listeners: neither proxy inspects content once a target is fully permitted.
+listeners (see
+[Enforcing egress through agentgated](#enforcing-egress-through-agentgated)):
+neither proxy inspects content once a target is fully permitted.
 - **DNS tunneling to a permitted domain.** Suffix matching says nothing
   about the labels *under* an allowed/non-denied domain, so an agent can
   encode data into query names like `<data>.api.anthropic.com` and have it
@@ -343,6 +436,15 @@ fixed" is signal, not noise:
    CGNAT, loopback — encoded in their low bits behind what otherwise looks
    like ordinary global-unicast IPv6. The private-IP guard now unwraps and
    validates the embedded address for all three.
+6. **The hard-override denylist itself was hostname-only.** `connect_denylist_file`
+   matches by hostname, so a CONNECT straight to a listed provider's IP —
+   `1.1.1.1` instead of `cloudflare-dns.com`, no lookup needed since these
+   are well-known addresses — never matched an entry at all, bypassing the
+   exact "regardless of `filter_mode`" guarantee round 2 added. Verified
+   live: `cloudflare-dns.com:443` got `403`, `1.1.1.1:443` got `200`, under
+   the same denylist. Fixed with `connect_denylist_resolve_ips`, which
+   resolves each listed hostname to its current IPs and blocks a match on
+   those too, refreshed independently of the file.
 
 ## Origins
 

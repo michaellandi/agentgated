@@ -122,6 +122,28 @@ func TestLoadListMissingFile(t *testing.T) {
 	}
 }
 
+func TestNewListAndEntries(t *testing.T) {
+	l := NewList([]string{"Example.COM", "1.1.1.1", " sub.example.net. "})
+
+	if l.Len() != 3 {
+		t.Fatalf("Len() = %d, want 3", l.Len())
+	}
+	if !l.Contains("example.com") || !l.Contains("1.1.1.1") || !l.Contains("sub.example.net") {
+		t.Fatalf("NewList entries not normalized/queryable as expected")
+	}
+
+	entries := l.Entries()
+	want := map[string]bool{"example.com": true, "1.1.1.1": true, "sub.example.net": true}
+	if len(entries) != len(want) {
+		t.Fatalf("Entries() = %v, want %d normalized entries", entries, len(want))
+	}
+	for _, e := range entries {
+		if !want[e] {
+			t.Errorf("Entries() contained unexpected entry %q", e)
+		}
+	}
+}
+
 func TestListReloadPicksUpChanges(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "list.txt")
 	if err := os.WriteFile(path, []byte("example.com\n"), 0o644); err != nil {

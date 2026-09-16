@@ -2,6 +2,7 @@ package connectproxy
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -49,7 +51,17 @@ func startProxyWith(t *testing.T, f filter.Filter, opts Options) string {
 
 func echoServer(t *testing.T) string {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	return echoServerOn(t, "127.0.0.1")
+}
+
+// echoServerOn is echoServer bound to a specific loopback address, so a
+// test can hold two distinct, dialable IPs (127.0.0.1 and ::1 are both
+// loopback and need no OS-level setup, unlike a second IPv4 loopback alias
+// such as 127.0.0.2) rather than two ports on the same address -- IP-based
+// denylist matching (matchesDenyListIP) is host-only and ignores port.
+func echoServerOn(t *testing.T, ip string) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", net.JoinHostPort(ip, "0"))
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
@@ -282,6 +294,135 @@ func TestConnectDenyListOverridesAllowedPolicy(t *testing.T) {
 	if status != http.StatusForbidden {
 		t.Fatalf("status = %d, want 403 for a host on the built-in denylist despite filter.None", status)
 	}
+}
+
+// fakeIPResolver is a deterministic, in-memory stand-in for
+// net.DefaultResolver, so tests can control exactly what a hostname
+// "resolves" to without a real DNS lookup. Safe for concurrent use since
+// the refresh loop under test calls LookupIPAddr from its own goroutine.
+type fakeIPResolver struct {
+	mu      sync.Mutex
+	answers map[string][]string // host -> IP strings
+}
+
+func (f *fakeIPResolver) set(host string, ips ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.answers == nil {
+		f.answers = make(map[string][]string)
+	}
+	f.answers[host] = ips
+}
+
+func (f *fakeIPResolver) LookupIPAddr(_ context.Context, host string) ([]net.IPAddr, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	ips, ok := f.answers[host]
+	if !ok {
+		return nil, fmt.Errorf("fakeIPResolver: no answer configured for %q", host)
+	}
+	addrs := make([]net.IPAddr, len(ips))
+	for i, ip := range ips {
+		addrs[i] = net.IPAddr{IP: net.ParseIP(ip)}
+	}
+	return addrs, nil
+}
+
+func TestConnectDenyListResolveIPsBlocksRawIP(t *testing.T) {
+	// The exact bypass this closes: an agent that knows a denylisted
+	// hostname's IP address directly, and CONNECTs to that instead of the
+	// name, skipping the hostname-based denyList.Contains check entirely.
+	resolver := &fakeIPResolver{}
+	resolver.set("doh.example", "203.0.113.9")
+
+	proxyAddr := startProxyWith(t, filter.Filter{Mode: filter.None}, Options{
+		DenyList:                  filter.NewList([]string{"doh.example"}),
+		ResolveDenyListIPs:        true,
+		DenyListIPRefreshInterval: time.Hour, // long enough not to fire during the test
+		IPResolver:                resolver,
+	})
+
+	_, _, status := connectRequest(t, proxyAddr, "203.0.113.9:443")
+	if status != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403 for the denylisted hostname's resolved IP", status)
+	}
+
+	// Sanity: this isn't "block every raw IP" -- an unrelated one must
+	// still be allowed through.
+	upstream := echoServer(t)
+	_, _, status2 := connectRequest(t, proxyAddr, upstream)
+	if status2 != http.StatusOK {
+		t.Fatalf("status = %d, want 200 for an IP not on the resolved denylist", status2)
+	}
+}
+
+func TestConnectDenyListResolveIPsDisabledLeavesRawIPUnblocked(t *testing.T) {
+	// ResolveDenyListIPs defaults to false (the zero value): the resolved
+	// set must never be consulted, so an otherwise-permitted raw IP that
+	// happens to match a denylisted hostname's address still gets through.
+	upstream := echoServer(t)
+	upstreamIP, _, err := net.SplitHostPort(upstream)
+	if err != nil {
+		t.Fatalf("split upstream addr: %v", err)
+	}
+
+	resolver := &fakeIPResolver{}
+	resolver.set("doh.example", upstreamIP)
+
+	proxyAddr := startProxyWith(t, filter.Filter{Mode: filter.None}, Options{
+		DenyList:   filter.NewList([]string{"doh.example"}),
+		IPResolver: resolver, // present but must be unused since ResolveDenyListIPs is false
+	})
+
+	_, _, status := connectRequest(t, proxyAddr, upstream)
+	if status != http.StatusOK {
+		t.Fatalf("status = %d, want 200 -- resolved-IP blocking must be inert when ResolveDenyListIPs is false", status)
+	}
+}
+
+func TestConnectDenyListResolveIPsRefreshPicksUpChange(t *testing.T) {
+	// A provider's IP can change without its hostname changing. The
+	// refresh loop, not just the one-time resolve at startup, is what
+	// keeps the resolved set current. Both addresses used below are real,
+	// dialable loopback listeners so an unblocked request resolves near-
+	// instantly instead of waiting out a dial timeout against a bogus IP.
+	upstream := echoServer(t)
+	upstreamIP, _, err := net.SplitHostPort(upstream)
+	if err != nil {
+		t.Fatalf("split upstream addr: %v", err)
+	}
+	placeholder := echoServerOn(t, "::1")
+	placeholderIP, _, err := net.SplitHostPort(placeholder)
+	if err != nil {
+		t.Fatalf("split placeholder addr: %v", err)
+	}
+
+	resolver := &fakeIPResolver{}
+	resolver.set("doh.example", placeholderIP) // not upstream's address yet
+
+	proxyAddr := startProxyWith(t, filter.Filter{Mode: filter.None}, Options{
+		DenyList:                  filter.NewList([]string{"doh.example"}),
+		ResolveDenyListIPs:        true,
+		DenyListIPRefreshInterval: 20 * time.Millisecond,
+		IPResolver:                resolver,
+	})
+
+	if _, _, status := connectRequest(t, proxyAddr, upstream); status != http.StatusOK {
+		t.Fatalf("status = %d, want 200 before the resolved address changes", status)
+	}
+
+	// The provider's IP changes -- same hostname, new address -- without
+	// anyone touching the denylist file.
+	resolver.set("doh.example", upstreamIP)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, _, status := connectRequest(t, proxyAddr, upstream); status == http.StatusForbidden {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("refresh loop never picked up the hostname's new resolved IP within 2s")
 }
 
 func TestConnectBlocksPrivateIPWhenGuardEnabled(t *testing.T) {

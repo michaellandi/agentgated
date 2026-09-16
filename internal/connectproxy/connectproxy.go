@@ -18,6 +18,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/michaellandi/agentgated/internal/filter"
@@ -27,7 +28,19 @@ import (
 const (
 	readHeaderTimeout = 10 * time.Second
 	dialTimeout       = 10 * time.Second
+
+	// denyListIPResolveTimeout bounds a single resolution pass over every
+	// DenyList hostname (not per-hostname), so a dead or slow resolver
+	// can't hang Proxy construction or wedge the refresh loop indefinitely.
+	denyListIPResolveTimeout = 10 * time.Second
 )
+
+// IPResolver looks up a hostname's IP addresses. Satisfied by
+// *net.Resolver (e.g. net.DefaultResolver); overridable in Options for
+// tests that need deterministic results without a real DNS lookup.
+type IPResolver interface {
+	LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error)
+}
 
 // Options holds Proxy's optional hardening knobs, each independent of
 // tenant/hostname policy. See internal/config for the corresponding
@@ -38,6 +51,15 @@ type Options struct {
 	BlockPrivateIPs bool
 	IdleTimeout     time.Duration
 	MaxDuration     time.Duration
+
+	// ResolveDenyListIPs, DenyListIPRefreshInterval, and IPResolver
+	// configure whether DenyList's hostnames are also resolved to IPs and
+	// matched directly against a CONNECT target — see
+	// ConnectDenyListResolveIPs in internal/config. IPResolver defaults to
+	// net.DefaultResolver if nil; overriding it is mainly for tests.
+	ResolveDenyListIPs        bool
+	DenyListIPRefreshInterval time.Duration
+	IPResolver                IPResolver
 }
 
 // Proxy is an HTTP CONNECT tunnel proxy that filters targets and relays
@@ -56,6 +78,15 @@ type Proxy struct {
 	blockPrivateIPs bool
 	idleTimeout     time.Duration
 	maxDuration     time.Duration
+
+	// denyListIPs holds denyList's hostnames resolved to IP addresses, kept
+	// current by a background refresh loop, so a CONNECT target given as a
+	// raw IP is matched against the same hosts denyList blocks by name.
+	// nil (and left nil) when ResolveDenyListIPs is false.
+	denyListIPsMu     sync.RWMutex
+	denyListIPs       *filter.List
+	ipResolver        IPResolver
+	ipRefreshInterval time.Duration
 }
 
 // New builds a Proxy from its dependencies and Options.
@@ -64,7 +95,7 @@ func New(r tenant.Resolver, logger *slog.Logger, opts Options) *Proxy {
 	for _, p := range opts.AllowedPorts {
 		ports[p] = struct{}{}
 	}
-	return &Proxy{
+	p := &Proxy{
 		resolver:        r,
 		logger:          logger,
 		allowedPorts:    ports,
@@ -72,6 +103,70 @@ func New(r tenant.Resolver, logger *slog.Logger, opts Options) *Proxy {
 		blockPrivateIPs: opts.BlockPrivateIPs,
 		idleTimeout:     opts.IdleTimeout,
 		maxDuration:     opts.MaxDuration,
+	}
+
+	if opts.ResolveDenyListIPs && opts.DenyList != nil {
+		p.ipResolver = opts.IPResolver
+		if p.ipResolver == nil {
+			p.ipResolver = net.DefaultResolver
+		}
+		p.ipRefreshInterval = opts.DenyListIPRefreshInterval
+
+		ctx, cancel := context.WithTimeout(context.Background(), denyListIPResolveTimeout)
+		p.refreshDenyListIPs(ctx)
+		cancel()
+
+		go p.refreshDenyListIPsLoop(context.Background())
+	}
+
+	return p
+}
+
+// refreshDenyListIPsLoop rebuilds denyListIPs on ipRefreshInterval until ctx
+// is done. Runs for the life of the process, since Proxy has no shutdown
+// path today.
+func (p *Proxy) refreshDenyListIPsLoop(ctx context.Context) {
+	ticker := time.NewTicker(p.ipRefreshInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			refreshCtx, cancel := context.WithTimeout(ctx, denyListIPResolveTimeout)
+			p.refreshDenyListIPs(refreshCtx)
+			cancel()
+		}
+	}
+}
+
+// refreshDenyListIPs resolves every denyList hostname and swaps the result
+// into denyListIPs. A hostname that fails to resolve this cycle is simply
+// left out of the new set rather than aborting the whole refresh — it's
+// still covered by the hostname-based denyList check either way, so this
+// only means its IP form goes unprotected until a later cycle succeeds,
+// never that a refresh failure blanks out IPs that resolved fine.
+func (p *Proxy) refreshDenyListIPs(ctx context.Context) {
+	var ips []string
+	failed := 0
+	for _, host := range p.denyList.Entries() {
+		addrs, err := p.ipResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			failed++
+			continue
+		}
+		for _, a := range addrs {
+			ips = append(ips, a.IP.String())
+		}
+	}
+
+	p.denyListIPsMu.Lock()
+	p.denyListIPs = filter.NewList(ips)
+	p.denyListIPsMu.Unlock()
+
+	if p.logger != nil {
+		p.logger.Info("resolved connect_denylist_file for IP-based blocking",
+			"hostnames", p.denyList.Len(), "resolved_ips", len(ips), "hostnames_failed", failed)
 	}
 }
 
@@ -134,6 +229,9 @@ func (p *Proxy) handle(conn net.Conn) {
 	decision, reason := evaluate(f, host), "policy"
 	if decision != filter.Block && p.denyList != nil && p.denyList.Contains(host) {
 		decision, reason = filter.Block, "connect_denylist"
+	}
+	if decision != filter.Block && p.matchesDenyListIP(host) {
+		decision, reason = filter.Block, "connect_denylist_ip"
 	}
 	if decision == filter.Block {
 		respond(conn, http.StatusForbidden, "host blocked by policy")
@@ -360,6 +458,24 @@ func evaluate(f filter.Filter, host string) filter.Decision {
 		return filter.Allow
 	}
 	return filter.Block
+}
+
+// matchesDenyListIP reports whether host — canonicalized via net.ParseIP so
+// an alternate textual form of the same address (e.g. IPv6 zero-compression
+// written differently) still matches — is one of denyList's hostnames'
+// currently-resolved IP addresses. Always false if ResolveDenyListIPs
+// wasn't configured (denyListIPs stays nil) or host isn't an IP literal at
+// all (a hostname target is already covered by the denyList.Contains check
+// in the caller).
+func (p *Proxy) matchesDenyListIP(host string) bool {
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	p.denyListIPsMu.RLock()
+	denyListIPs := p.denyListIPs
+	p.denyListIPsMu.RUnlock()
+	return denyListIPs != nil && denyListIPs.Contains(ip.String())
 }
 
 func clientAddr(conn net.Conn) string {

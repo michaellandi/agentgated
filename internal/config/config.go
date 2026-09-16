@@ -68,6 +68,26 @@ type Config struct {
 	// there is no separate override list. Empty path disables it.
 	ConnectDenyListFile string `yaml:"connect_denylist_file"`
 
+	// ConnectDenyListResolveIPs additionally resolves each
+	// ConnectDenyListFile hostname to its current IP addresses and blocks a
+	// CONNECT target matching one of them directly, on top of the hostname
+	// match above. Without this, ConnectDenyListFile's "regardless of
+	// filter_mode" guarantee holds only for a target given by hostname — an
+	// agent that already knows (or hardcodes) a listed resolver's IP
+	// address, e.g. 1.1.1.1 for cloudflare-dns.com, can CONNECT to it
+	// directly and the hostname-only list never sees a name to match
+	// against. This closes that specific gap for whatever's already on the
+	// list; it can't protect against a resolver that was never listed in
+	// the first place — no denylist can.
+	ConnectDenyListResolveIPs bool `yaml:"connect_denylist_resolve_ips"`
+
+	// ConnectDenyListIPRefreshInterval controls how often
+	// ConnectDenyListResolveIPs re-resolves ConnectDenyListFile's hostnames,
+	// independent of when the file itself is reloaded (a provider's IP can
+	// change without the hostname list changing). Ignored if
+	// ConnectDenyListResolveIPs is false.
+	ConnectDenyListIPRefreshInterval time.Duration `yaml:"connect_denylist_ip_refresh_interval"`
+
 	// ConnectBlockPrivateIPs rejects a CONNECT target that resolves to a
 	// loopback, link-local, private, or unspecified address, regardless of
 	// filter_mode or any allow list — including one populated from a
@@ -105,20 +125,22 @@ type Config struct {
 // Default returns the configuration used for any fields a loaded file omits.
 func Default() Config {
 	return Config{
-		DNSListen:              ":53",
-		DNSUpstream:            "1.1.1.1:53",
-		FilterMode:             FilterAllow,
-		AllowListFile:          "/etc/agentgated/allowlist.txt",
-		DenyListFile:           "/etc/agentgated/denylist.txt",
-		DNSCache:               true,
-		DNSCacheMaxTTL:         time.Hour,
-		PolicyRefreshInterval:  5 * time.Minute,
-		PolicyFetchTimeout:     10 * time.Second,
-		ConnectAllowedPorts:    []string{"443"},
-		ConnectDenyListFile:    "/etc/agentgated/connect-denylist.txt",
-		ConnectBlockPrivateIPs: true,
-		ConnectIdleTimeout:     5 * time.Minute,
-		ConnectMaxDuration:     time.Hour,
+		DNSListen:                        ":53",
+		DNSUpstream:                      "1.1.1.1:53",
+		FilterMode:                       FilterAllow,
+		AllowListFile:                    "/etc/agentgated/allowlist.txt",
+		DenyListFile:                     "/etc/agentgated/denylist.txt",
+		DNSCache:                         true,
+		DNSCacheMaxTTL:                   time.Hour,
+		PolicyRefreshInterval:            5 * time.Minute,
+		PolicyFetchTimeout:               10 * time.Second,
+		ConnectAllowedPorts:              []string{"443"},
+		ConnectDenyListFile:              "/etc/agentgated/connect-denylist.txt",
+		ConnectDenyListResolveIPs:        true,
+		ConnectDenyListIPRefreshInterval: 10 * time.Minute,
+		ConnectBlockPrivateIPs:           true,
+		ConnectIdleTimeout:               5 * time.Minute,
+		ConnectMaxDuration:               time.Hour,
 	}
 }
 

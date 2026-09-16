@@ -79,6 +79,32 @@ func normalize(name string) string {
 	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(name), "."))
 }
 
+// NewList returns a List containing exactly entries, each normalized the
+// same way LoadList/ParseList normalize a line. Used to build a List from
+// values computed at runtime (e.g. resolved IP addresses) rather than read
+// from a file.
+func NewList(entries []string) *List {
+	l := &List{entries: make(map[string]struct{}, len(entries))}
+	for _, e := range entries {
+		l.entries[normalize(e)] = struct{}{}
+	}
+	return l
+}
+
+// Entries returns a snapshot of l's normalized entries. Used to enumerate a
+// hostname list's contents for further processing (e.g. resolving each
+// hostname to its current IP addresses) rather than just testing
+// membership.
+func (l *List) Entries() []string {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	out := make([]string, 0, len(l.entries))
+	for e := range l.entries {
+		out = append(out, e)
+	}
+	return out
+}
+
 // Contains reports whether name matches an entry exactly or is a subdomain
 // of one.
 func (l *List) Contains(name string) bool {

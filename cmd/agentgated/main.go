@@ -28,10 +28,20 @@ var version = "dev"
 func main() {
 	configPath := flag.String("config", "/etc/agentgated/agentgated.yaml", "path to config file")
 	showVersion := flag.Bool("version", false, "print version and exit")
+	validate := flag.Bool("validate", false, "load the config and every list file it references, then exit — 0 if all load cleanly, 1 otherwise; binds no listener and sends no signal")
 	flag.Parse()
 
 	if *showVersion {
 		fmt.Println("agentgated", version)
+		return
+	}
+
+	if *validate {
+		if err := validateConfig(*configPath); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println("config OK")
 		return
 	}
 
@@ -85,11 +95,13 @@ func run(configPath string, logger *slog.Logger) error {
 
 	p := proxy.New(cfg, resolver, cache.New(cfg.DNSCacheMaxTTL), logger)
 	cp := connectproxy.New(resolver, logger, connectproxy.Options{
-		AllowedPorts:    cfg.ConnectAllowedPorts,
-		DenyList:        connectDenyList,
-		BlockPrivateIPs: cfg.ConnectBlockPrivateIPs,
-		IdleTimeout:     cfg.ConnectIdleTimeout,
-		MaxDuration:     cfg.ConnectMaxDuration,
+		AllowedPorts:              cfg.ConnectAllowedPorts,
+		DenyList:                  connectDenyList,
+		BlockPrivateIPs:           cfg.ConnectBlockPrivateIPs,
+		IdleTimeout:               cfg.ConnectIdleTimeout,
+		MaxDuration:               cfg.ConnectMaxDuration,
+		ResolveDenyListIPs:        cfg.ConnectDenyListResolveIPs,
+		DenyListIPRefreshInterval: cfg.ConnectDenyListIPRefreshInterval,
 	})
 
 	logger.Info("starting agentgated",
@@ -102,6 +114,7 @@ func run(configPath string, logger *slog.Logger) error {
 		"connect_listen", cfg.ConnectListen,
 		"connect_allowed_ports", cfg.ConnectAllowedPorts,
 		"connect_denylist_entries", connectDenyList.Len(),
+		"connect_denylist_resolve_ips", cfg.ConnectDenyListResolveIPs,
 		"connect_block_private_ips", cfg.ConnectBlockPrivateIPs,
 		"connect_idle_timeout", cfg.ConnectIdleTimeout,
 		"connect_max_duration", cfg.ConnectMaxDuration,
@@ -147,6 +160,44 @@ func reloadList(name, path string, l *filter.List, logger *slog.Logger) {
 		return
 	}
 	logger.Info("reloaded list", "list", name, "path", path, "entries", l.Len())
+}
+
+// validateConfig loads configPath and everything reloadOnSIGHUP re-reads —
+// allowlist_file, denylist_file, connect_denylist_file — plus the two URL
+// templates, returning the first error found. It binds no listener and
+// sends no signal.
+//
+// `kill -HUP` on its own (what ExecReload runs) always exits 0: it only
+// delivers a signal, it can't see whether the daemon's subsequent reload
+// succeeded. Running `agentgated -validate` first and gating the signal on
+// it — `agentgated -validate && kill -HUP <pid>` — mirrors `squid -k parse
+// && reconfigure`, so a botched list edit fails the reload command itself
+// instead of only showing up as a "reload failed" log line after the fact.
+func validateConfig(configPath string) error {
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		return err
+	}
+	if _, err := filter.LoadList(cfg.AllowListFile); err != nil {
+		return fmt.Errorf("allowlist_file: %w", err)
+	}
+	if _, err := filter.LoadList(cfg.DenyListFile); err != nil {
+		return fmt.Errorf("denylist_file: %w", err)
+	}
+	if _, err := filter.LoadList(cfg.ConnectDenyListFile); err != nil {
+		return fmt.Errorf("connect_denylist_file: %w", err)
+	}
+	if cfg.AllowListURLTemplate != "" {
+		if _, err := tenant.ParseTemplate(cfg.AllowListURLTemplate); err != nil {
+			return fmt.Errorf("allowlist_url_template: %w", err)
+		}
+	}
+	if cfg.DenyListURLTemplate != "" {
+		if _, err := tenant.ParseTemplate(cfg.DenyListURLTemplate); err != nil {
+			return fmt.Errorf("denylist_url_template: %w", err)
+		}
+	}
+	return nil
 }
 
 // buildResolver returns a StaticResolver using fallback directly when
