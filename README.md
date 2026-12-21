@@ -37,7 +37,7 @@ through "harmless" DNS lookups or HTTP requests.
   background with fail-safe fallback to the last-known-good list
 - Configurable redirect IP for blocked A queries, or NXDOMAIN
 - In-memory response cache honoring upstream TTLs, capped at a configurable
-  maximum
+  maximum lifetime and a configurable maximum number of entries
 - Structured per-query and per-connection logging to stdout or a log file
 - Single static binary, no runtime dependencies
 
@@ -217,6 +217,7 @@ options:
 | `dns_blocked_ip` | *(empty)* | IP to answer with for a blocked `A` query; empty means NXDOMAIN |
 | `dns_cache` | `true` | Enable in-memory DNS response caching |
 | `dns_cache_max_ttl` | `1h` | Upper bound on cached DNS entry lifetime |
+| `dns_cache_max_entries` | `10000` | Maximum number of cached DNS responses; expired entries are dropped on lookup, and the oldest remaining entry is evicted when the cache is full |
 | `log_path` | *(empty)* | Log file path; empty logs to stdout |
 | `connect_listen` | *(empty)* | Address for the HTTP CONNECT proxy, e.g. `:3128`; empty disables it |
 | `connect_allowed_ports` | `["443"]` | Ports a CONNECT target may use; empty means unrestricted |
