@@ -59,6 +59,9 @@ func (p *Proxy) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 	if p.cfg.DNSCache {
 		if cached, ok := p.cache.Get(q); ok {
 			cached.Id = r.Id
+			// Preserve the client's question, including 0x20-bit case, so a
+			// cache hit still matches the query that was just asked.
+			cached.Question = r.Question
 			p.write(w, cached)
 			p.log(q, client, "allow", "cache", start, nil)
 			return

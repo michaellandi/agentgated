@@ -93,7 +93,7 @@ func run(configPath string, logger *slog.Logger) error {
 		return fmt.Errorf("loading connect denylist: %w", err)
 	}
 
-	p := proxy.New(cfg, resolver, cache.New(cfg.DNSCacheMaxTTL), logger)
+	p := proxy.New(cfg, resolver, cache.NewWithMaxEntries(cfg.DNSCacheMaxTTL, cfg.DNSCacheMaxEntries), logger)
 	cp := connectproxy.New(resolver, logger, connectproxy.Options{
 		AllowedPorts:              cfg.ConnectAllowedPorts,
 		DenyList:                  connectDenyList,

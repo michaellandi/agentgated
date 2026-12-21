@@ -38,16 +38,17 @@ const (
 // (filter_mode, allowlist_file, denylist_file, log_path) apply to all of
 // them.
 type Config struct {
-	DNSListen      string        `yaml:"dns_listen"`
-	DNSUpstream    string        `yaml:"dns_upstream"`
-	FilterMode     FilterMode    `yaml:"filter_mode"`
-	AllowListFile  string        `yaml:"allowlist_file"`
-	DenyListFile   string        `yaml:"denylist_file"`
-	DNSBlockedIP   string        `yaml:"dns_blocked_ip"`
-	DNSCache       bool          `yaml:"dns_cache"`
-	DNSCacheMaxTTL time.Duration `yaml:"dns_cache_max_ttl"`
-	LogPath        string        `yaml:"log_path"`
-	ConnectListen  string        `yaml:"connect_listen"`
+	DNSListen          string        `yaml:"dns_listen"`
+	DNSUpstream        string        `yaml:"dns_upstream"`
+	FilterMode         FilterMode    `yaml:"filter_mode"`
+	AllowListFile      string        `yaml:"allowlist_file"`
+	DenyListFile       string        `yaml:"denylist_file"`
+	DNSBlockedIP       string        `yaml:"dns_blocked_ip"`
+	DNSCache           bool          `yaml:"dns_cache"`
+	DNSCacheMaxTTL     time.Duration `yaml:"dns_cache_max_ttl"`
+	DNSCacheMaxEntries int           `yaml:"dns_cache_max_entries"`
+	LogPath            string        `yaml:"log_path"`
+	ConnectListen      string        `yaml:"connect_listen"`
 
 	// ConnectAllowedPorts restricts which ports a CONNECT target may use,
 	// independent of the hostname policy. A CONNECT tunnel isn't inspected
@@ -132,6 +133,7 @@ func Default() Config {
 		DenyListFile:                     "/etc/agentgated/denylist.txt",
 		DNSCache:                         true,
 		DNSCacheMaxTTL:                   time.Hour,
+		DNSCacheMaxEntries:               10000,
 		PolicyRefreshInterval:            5 * time.Minute,
 		PolicyFetchTimeout:               10 * time.Second,
 		ConnectAllowedPorts:              []string{"443"},
@@ -177,6 +179,9 @@ func (c Config) Validate() error {
 	}
 	if c.DNSUpstream == "" {
 		return fmt.Errorf("dns_upstream must not be empty")
+	}
+	if c.DNSCacheMaxEntries < 0 {
+		return fmt.Errorf("invalid dns_cache_max_entries %d", c.DNSCacheMaxEntries)
 	}
 	for _, p := range c.ConnectAllowedPorts {
 		n, err := strconv.Atoi(p)

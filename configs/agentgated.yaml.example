@@ -65,9 +65,12 @@ policy_fetch_timeout: 10s
 dns_blocked_ip: "0.0.0.0"
 
 # Cache upstream DNS responses in memory, honoring response TTLs up to
-# dns_cache_max_ttl.
+# dns_cache_max_ttl. dns_cache_max_entries bounds how many responses are
+# retained; expired entries are dropped on lookup, and the oldest remaining
+# entry is evicted when the cache is full. 0 uses the default of 10000.
 dns_cache: true
 dns_cache_max_ttl: 1h
+dns_cache_max_entries: 10000
 
 # Path to a log file. Leave empty to log to stdout.
 log_path: ""
