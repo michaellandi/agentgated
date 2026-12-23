@@ -2,6 +2,7 @@ package connectproxy
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -38,15 +39,45 @@ func startProxy(t *testing.T, f filter.Filter) string {
 
 func startProxyWith(t *testing.T, f filter.Filter, opts Options) string {
 	t.Helper()
+	addr, _ := startProxyWithLogger(t, f, opts, testLogger())
+	return addr
+}
+
+func startProxyWithLogger(t *testing.T, f filter.Filter, opts Options, logger *slog.Logger) (string, *Proxy) {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
 	t.Cleanup(func() { ln.Close() })
 
-	p := New(tenant.StaticResolver{Filter: f}, testLogger(), opts)
+	p := New(tenant.StaticResolver{Filter: f}, logger, opts)
 	go p.Serve(ln)
-	return ln.Addr().String()
+	return ln.Addr().String(), p
+}
+
+// syncBuffer is a concurrency-safe bytes.Buffer so a test can read slog
+// output while the proxy's handlers are still writing to it.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+func capturingLogger() (*slog.Logger, *syncBuffer) {
+	buf := &syncBuffer{}
+	return slog.New(slog.NewTextHandler(buf, nil)), buf
 }
 
 func echoServer(t *testing.T) string {
@@ -478,11 +509,19 @@ func TestIsDisallowedIPCoversSharedAndReservedRanges(t *testing.T) {
 	// address space (100.64.0.0/10, RFC 6598), which carrier-grade NAT and
 	// overlay networks such as Tailscale use.
 	disallowed := []string{
-		"100.64.0.1",      // RFC 6598 shared address space (CGNAT / Tailscale)
-		"100.127.255.254", // top of 100.64.0.0/10
-		"198.18.0.1",      // RFC 2544 benchmark testing
-		"240.0.0.1",       // reserved for future use
-		"239.1.1.1",       // global (non-link-local) multicast
+		"100.64.0.1",       // RFC 6598 shared address space (CGNAT / Tailscale)
+		"100.127.255.254",  // top of 100.64.0.0/10
+		"198.18.0.1",       // RFC 2544 benchmark testing
+		"240.0.0.1",        // reserved for future use
+		"239.1.1.1",        // global (non-link-local) multicast
+		"0.1.2.3",          // RFC 1122 "this network" (0.0.0.0/8); IsUnspecified only matches 0.0.0.0
+		"0.0.0.0",          // unspecified, already covered by IsUnspecified
+		"255.255.255.255",  // IPv4 limited broadcast
+		"64:ff9b:1::1",     // RFC 8215 local-use NAT64
+		"64:ff9b:1:ffff::", // still inside 64:ff9b:1::/48
+		"fec0::1",          // deprecated IPv6 site-local
+		"feff:ffff::1",     // top of fec0::/10
+		"100::1",           // RFC 6666 discard-only
 	}
 	for _, ip := range disallowed {
 		if !isDisallowedIP(net.ParseIP(ip)) {
@@ -506,6 +545,7 @@ func TestIsDisallowedIPUnwrapsEmbeddedIPv4(t *testing.T) {
 		{"6to4 embedding a private address (10.0.0.1)", "2002:a00:1::"},
 		{"NAT64 embedding a CGNAT address (100.64.0.1)", "64:ff9b::6440:1"},
 		{"Teredo embedding loopback (127.0.0.1, XOR-obfuscated)", "2001::80ff:fffe"},
+		{"IPv4-compatible embedding loopback (127.0.0.1)", "::127.0.0.1"},
 	}
 	for _, c := range cases {
 		if !isDisallowedIP(net.ParseIP(c.ip)) {
@@ -603,5 +643,154 @@ func TestConnectRejectsNonConnectMethod(t *testing.T) {
 	}
 	if status != http.StatusMethodNotAllowed {
 		t.Fatalf("status = %d, want 405", status)
+	}
+}
+
+func TestConnectDenyListResolveIPsBlocksHostnameResolvingToDenyListIP(t *testing.T) {
+	// matchesDenyListIP only inspects a raw IP literal in the CONNECT
+	// target. A client that CONNECTs to an allowed hostname whose A/AAAA
+	// records point at a denylisted resolver IP would otherwise skip the
+	// IP check entirely and be dialed. Both BlockPrivateIPs settings must
+	// close that path: the private-IP guard never looks at denyListIPs,
+	// and with the guard off the proxy previously dialed the hostname
+	// with no resolution of its own.
+	for _, blockPrivate := range []bool{true, false} {
+		t.Run(fmt.Sprintf("BlockPrivateIPs=%v", blockPrivate), func(t *testing.T) {
+			resolver := &fakeIPResolver{}
+			resolver.set("doh.example", "203.0.113.9")
+			resolver.set("alias.example", "203.0.113.9")
+
+			logger, logs := capturingLogger()
+			proxyAddr, _ := startProxyWithLogger(t, filter.Filter{Mode: filter.None}, Options{
+				DenyList:                  filter.NewList([]string{"doh.example"}),
+				ResolveDenyListIPs:        true,
+				DenyListIPRefreshInterval: time.Hour,
+				IPResolver:                resolver,
+				BlockPrivateIPs:           blockPrivate,
+			}, logger)
+
+			_, _, status := connectRequest(t, proxyAddr, "alias.example:443")
+			if status != http.StatusForbidden {
+				t.Fatalf("status = %d, want 403 for a hostname resolving to a denylist IP", status)
+			}
+			waitForLogReason(t, logs, "connect_denylist_ip")
+		})
+	}
+}
+
+func TestConnectDenyListResolveIPsBlocksHostnameIfAnyResolvedIPIsDenied(t *testing.T) {
+	// Fail closed: a hostname that returns one ordinary address and one
+	// denylist address must not be dialed on the ordinary one.
+	resolver := &fakeIPResolver{}
+	resolver.set("doh.example", "203.0.113.9")
+	resolver.set("mixed.example", "93.184.216.34", "203.0.113.9")
+
+	logger, logs := capturingLogger()
+	proxyAddr, _ := startProxyWithLogger(t, filter.Filter{Mode: filter.None}, Options{
+		DenyList:                  filter.NewList([]string{"doh.example"}),
+		ResolveDenyListIPs:        true,
+		DenyListIPRefreshInterval: time.Hour,
+		IPResolver:                resolver,
+	}, logger)
+
+	_, _, status := connectRequest(t, proxyAddr, "mixed.example:443")
+	if status != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403 when any resolved IP is on the denylist", status)
+	}
+	waitForLogReason(t, logs, "connect_denylist_ip")
+}
+
+// waitForLogReason polls until the proxy logs reason. handle writes the
+// HTTP response before the decision log line, so connectRequest can return
+// before the reason is visible.
+func waitForLogReason(t *testing.T, logs *syncBuffer, reason string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(logs.String(), reason) {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("log = %q, want block reason %s", logs.String(), reason)
+}
+
+func TestIsDisallowedIPRejectsThisNetworkNAT64LocalAndSiteLocal(t *testing.T) {
+	// Dedicated coverage for the ranges called out as missing from
+	// extraDisallowedCIDRs: 0.0.0.0/8, RFC 8215 local-use NAT64, and
+	// deprecated IPv6 site-local. The broader table in
+	// TestIsDisallowedIPCoversSharedAndReservedRanges includes these too.
+	for _, ip := range []string{"0.1.2.3", "64:ff9b:1::1", "fec0::1"} {
+		if !isDisallowedIP(net.ParseIP(ip)) {
+			t.Errorf("isDisallowedIP(%q) = false, want true", ip)
+		}
+	}
+}
+
+func TestConnectDialFallsBackAcrossValidatedIPs(t *testing.T) {
+	// After validating every resolved address, dialing must try the
+	// remaining IPs if the first one is unreachable. Returning only
+	// addrs[0] made a dual-stack name whose first answer was a dead
+	// address fail even when a later address was live.
+	upstream := echoServer(t)
+	upstreamIP, upstreamPort, err := net.SplitHostPort(upstream)
+	if err != nil {
+		t.Fatalf("split upstream addr: %v", err)
+	}
+
+	resolver := &fakeIPResolver{}
+	resolver.set("doh.example", "203.0.113.9")
+	// 127.0.0.2 is loopback and refuses a connection on upstreamPort
+	// (nothing is listening there); 127.0.0.1 is the echo server.
+	resolver.set("dual.example", "127.0.0.2", upstreamIP)
+
+	proxyAddr := startProxyWith(t, filter.Filter{Mode: filter.None}, Options{
+		DenyList:                  filter.NewList([]string{"doh.example"}),
+		ResolveDenyListIPs:        true,
+		DenyListIPRefreshInterval: time.Hour,
+		IPResolver:                resolver,
+		BlockPrivateIPs:           false, // loopback fixtures would otherwise be rejected
+	})
+
+	conn, br, status := connectRequest(t, proxyAddr, net.JoinHostPort("dual.example", upstreamPort))
+	if status != http.StatusOK {
+		t.Fatalf("status = %d, want 200 after falling back to the second validated IP", status)
+	}
+
+	if _, err := conn.Write([]byte("ping")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	buf := make([]byte, 4)
+	if _, err := io.ReadFull(br, buf); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if string(buf) != "ping" {
+		t.Fatalf("echo = %q, want %q", buf, "ping")
+	}
+}
+
+func TestNewZeroDenyListIPRefreshIntervalDoesNotPanic(t *testing.T) {
+	// time.NewTicker panics if d <= 0. A zero refresh interval is a
+	// plausible misconfiguration (or an explicit "resolve once") and
+	// must not crash the process; the startup resolution should still
+	// populate denyListIPs so raw-IP denylist matching stays active.
+	resolver := &fakeIPResolver{}
+	resolver.set("doh.example", "203.0.113.9")
+
+	proxyAddr := startProxyWith(t, filter.Filter{Mode: filter.None}, Options{
+		DenyList:                  filter.NewList([]string{"doh.example"}),
+		ResolveDenyListIPs:        true,
+		DenyListIPRefreshInterval: 0,
+		IPResolver:                resolver,
+	})
+
+	// If the refresh goroutine called NewTicker(0), the process would
+	// already have crashed. Give it a moment anyway, then confirm the
+	// startup resolve still blocks the denylisted IP.
+	time.Sleep(20 * time.Millisecond)
+
+	_, _, status := connectRequest(t, proxyAddr, "203.0.113.9:443")
+	if status != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403 for the denylisted hostname's resolved IP with refresh interval 0", status)
 	}
 }

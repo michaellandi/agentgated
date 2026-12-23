@@ -26,9 +26,11 @@ through "harmless" DNS lookups or HTTP requests.
   termination). Independent of that hostname policy, it also: restricts
   which ports a target may use, always blocks hosts on a built-in denylist
   (seeded with known DNS-over-HTTPS/DNS-over-TLS resolvers) regardless of
-  any allow list, rejects a target that resolves to an internal-only
-  address (loopback, link-local/cloud-metadata, private, or shared/CGNAT
-  space), and bounds how long any tunnel can stay open
+  any allow list — including by resolved IP, whether the client sent the
+  address or a hostname that resolves to it — rejects a target that
+  resolves to an internal-only address (loopback, link-local/cloud-metadata,
+  private, shared/CGNAT, or other non-global space), and bounds how long
+  any tunnel can stay open
 - Static allow list or deny list filtering by hostname (suffix-matched, so an
   entry also covers its subdomains), shared by both proxies — reloadable
   live on `SIGHUP`, no restart needed
@@ -222,7 +224,7 @@ options:
 | `connect_listen` | *(empty)* | Address for the HTTP CONNECT proxy, e.g. `:3128`; empty disables it |
 | `connect_allowed_ports` | `["443"]` | Ports a CONNECT target may use; empty means unrestricted |
 | `connect_denylist_file` | `/etc/agentgated/connect-denylist.txt` | Hostnames a CONNECT target is always blocked against, regardless of `filter_mode` or any allow list — see [Security model and known limitations](#security-model-and-known-limitations) |
-| `connect_denylist_resolve_ips` | `true` | Also resolve `connect_denylist_file`'s hostnames to IPs and block a CONNECT target matching one directly — closes the raw-IP form of the same bypass the hostname list blocks by name |
+| `connect_denylist_resolve_ips` | `true` | Also resolve `connect_denylist_file`'s hostnames to IPs and block a CONNECT target matching one — a raw IP, or a hostname that resolves to one of those addresses |
 | `connect_denylist_ip_refresh_interval` | `10m` | How often `connect_denylist_resolve_ips` re-resolves; independent of when the file itself is reloaded |
 | `connect_block_private_ips` | `true` | Reject a CONNECT target resolving to a loopback/link-local/private/unspecified address, regardless of policy |
 | `connect_idle_timeout` | `5m` | Close a CONNECT tunnel after this long with no data in either direction; `0` disables it |
@@ -347,25 +349,32 @@ policy (see the `connect_*` options above):
   needs no lookup to find — so `connect_denylist_resolve_ips` (default
   `true`) additionally resolves every listed hostname and blocks a match on
   the address too, refreshed on `connect_denylist_ip_refresh_interval`
-  independent of the file itself. Neither form makes the list exhaustive —
-  a resolver that was never added can't be blocked by name or by address —
-  only that whatever *is* listed is blocked either way it's reached.
+  independent of the file itself. That IP check applies both to a CONNECT
+  given as a raw IP and to a hostname target whose resolved addresses land
+  on the set (for example a DNS alias pointing at a listed resolver). The
+  hostname is resolved once and the validated address is dialed directly,
+  so a later lookup cannot swap in a denylisted IP. Neither form makes the
+  list exhaustive — a resolver that was never added can't be blocked by
+  name or by address — only that whatever *is* listed is blocked either
+  way it's reached.
 - **Private/internal-address blocking.** `connect_block_private_ips`
   (default `true`) rejects a target resolving to a loopback, link-local
   (including a cloud metadata endpoint like `169.254.169.254`), private,
-  unspecified, or shared/carrier-grade-NAT (`100.64.0.0/10` — notably what
-  overlay networks like Tailscale use) address, regardless of any allow
-  list; Go's own `net.IP.IsPrivate` only covers RFC 1918 + RFC 4193 and its
-  documentation says as much ("should not be used for access control"), so
-  this is deliberately broader than that one check. It also looks inside
-  6to4, NAT64, and Teredo IPv6 addresses, each of which can carry an
-  otherwise-disallowed IPv4 address encoded in its low bits behind what
-  otherwise looks like ordinary global-unicast IPv6. The resolved address is
-  validated once and dialed directly rather than the hostname a second time,
-  so a DNS answer that changes between the check and the dial can't slip a
-  disallowed address through — and if resolution itself fails, the target is
-  blocked rather than falling through to the dialer's own unvalidated
-  lookup.
+  unspecified, shared/carrier-grade-NAT (`100.64.0.0/10` — notably what
+  overlay networks like Tailscale use), `0.0.0.0/8` ("this network"),
+  deprecated IPv6 site-local (`fec0::/10`), or local-use NAT64
+  (`64:ff9b:1::/48`) address, regardless of any allow list; Go's own
+  `net.IP.IsPrivate` only covers RFC 1918 + RFC 4193 and its documentation
+  says as much ("should not be used for access control"), so this is
+  deliberately broader than that one check. It also looks inside 6to4,
+  NAT64, Teredo, and deprecated IPv4-compatible IPv6 addresses, each of
+  which can carry an otherwise-disallowed IPv4 address encoded in its low
+  bits behind what otherwise looks like ordinary global-unicast IPv6. Every
+  resolved address is validated, then the validated IPs are dialed in
+  order rather than the hostname a second time, so a DNS answer that
+  changes between the check and the dial can't slip a disallowed address
+  through — and if resolution itself fails, the target is blocked rather
+  than falling through to the dialer's own unvalidated lookup.
 - **Bounded tunnel lifetime.** `connect_idle_timeout` and
   `connect_max_duration` close a tunnel after inactivity or a hard ceiling,
   respectively, so a permitted tunnel can't stay open indefinitely.
@@ -446,6 +455,15 @@ fixed" is signal, not noise:
    the same denylist. Fixed with `connect_denylist_resolve_ips`, which
    resolves each listed hostname to its current IPs and blocks a match on
    those too, refreshed independently of the file.
+7. **Resolved denylist IPs were only matched against raw-IP CONNECT
+   targets, and hostname resolution had a few remaining holes.** A client
+   that sent `CONNECT` to an allowed hostname whose DNS answers pointed at
+   a denylisted resolver IP skipped the IP check, because that check only
+   ran on IP literals. Hostname targets are now resolved and every address
+   is matched against the denylist set before dialing, and the proxy dials
+   those validated IPs (falling back across them if the first is
+   unreachable) rather than looking the name up again. The private-IP
+   guard also now rejects `0.0.0.0/8`, `64:ff9b:1::/48`, and `fec0::/10`.
 
 ## Origins
 

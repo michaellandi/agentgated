@@ -54,9 +54,12 @@ type Options struct {
 
 	// ResolveDenyListIPs, DenyListIPRefreshInterval, and IPResolver
 	// configure whether DenyList's hostnames are also resolved to IPs and
-	// matched directly against a CONNECT target — see
-	// ConnectDenyListResolveIPs in internal/config. IPResolver defaults to
-	// net.DefaultResolver if nil; overriding it is mainly for tests.
+	// matched against a CONNECT target — including a hostname target whose
+	// own addresses land on that resolved set. See ConnectDenyListResolveIPs
+	// in internal/config. IPResolver defaults to net.DefaultResolver if nil;
+	// overriding it is mainly for tests. DenyListIPRefreshInterval <= 0
+	// keeps the startup resolution and skips the periodic refresh loop
+	// (time.NewTicker panics on a non-positive interval).
 	ResolveDenyListIPs        bool
 	DenyListIPRefreshInterval time.Duration
 	IPResolver                IPResolver
@@ -80,8 +83,9 @@ type Proxy struct {
 	maxDuration     time.Duration
 
 	// denyListIPs holds denyList's hostnames resolved to IP addresses, kept
-	// current by a background refresh loop, so a CONNECT target given as a
-	// raw IP is matched against the same hosts denyList blocks by name.
+	// current by a background refresh loop, so a CONNECT target is matched
+	// against the same hosts denyList blocks by name — whether the client
+	// sent the raw IP or a hostname that resolves to it.
 	// nil (and left nil) when ResolveDenyListIPs is false.
 	denyListIPsMu     sync.RWMutex
 	denyListIPs       *filter.List
@@ -103,20 +107,26 @@ func New(r tenant.Resolver, logger *slog.Logger, opts Options) *Proxy {
 		blockPrivateIPs: opts.BlockPrivateIPs,
 		idleTimeout:     opts.IdleTimeout,
 		maxDuration:     opts.MaxDuration,
+		ipResolver:      opts.IPResolver,
+	}
+	if p.ipResolver == nil {
+		p.ipResolver = net.DefaultResolver
 	}
 
 	if opts.ResolveDenyListIPs && opts.DenyList != nil {
-		p.ipResolver = opts.IPResolver
-		if p.ipResolver == nil {
-			p.ipResolver = net.DefaultResolver
-		}
 		p.ipRefreshInterval = opts.DenyListIPRefreshInterval
 
 		ctx, cancel := context.WithTimeout(context.Background(), denyListIPResolveTimeout)
 		p.refreshDenyListIPs(ctx)
 		cancel()
 
-		go p.refreshDenyListIPsLoop(context.Background())
+		// time.NewTicker panics if the interval is <= 0. A zero (or
+		// negative) refresh interval still keeps the startup resolution
+		// above, so IP-based denylist matching stays active; it just
+		// isn't rebuilt again until process restart.
+		if p.ipRefreshInterval > 0 {
+			go p.refreshDenyListIPsLoop(context.Background())
+		}
 	}
 
 	return p
@@ -239,18 +249,18 @@ func (p *Proxy) handle(conn net.Conn) {
 		return
 	}
 
-	addr := req.Host
-	if p.blockPrivateIPs {
-		resolved, ok := resolveSafeAddr(context.Background(), host, port)
-		if !ok {
-			respond(conn, http.StatusForbidden, "target address not permitted")
-			p.log(client, req.Method, req.Host, "block", "private_ip", start)
-			return
+	addrs, blockReason := p.validatedDialAddrs(host, port)
+	if blockReason != "" {
+		msg := "host blocked by policy"
+		if blockReason == "private_ip" || blockReason == "resolve_failed" {
+			msg = "target address not permitted"
 		}
-		addr = resolved
+		respond(conn, http.StatusForbidden, msg)
+		p.log(client, req.Method, req.Host, "block", blockReason, start)
+		return
 	}
 
-	upstream, err := net.DialTimeout("tcp", addr, dialTimeout)
+	upstream, err := dialAny(addrs, dialTimeout)
 	if err != nil {
 		respond(conn, http.StatusBadGateway, "upstream connect failed")
 		p.log(client, req.Method, req.Host, "allow", "dial_failed", start)
@@ -266,36 +276,105 @@ func (p *Proxy) handle(conn net.Conn) {
 	relay(conn, upstream, p.idleTimeout, p.maxDuration)
 }
 
-// resolveSafeAddr resolves host and rejects it if resolution fails or any
-// candidate address is disallowed (see isDisallowedIP) — guarding against
-// an allowed hostname (or one later rebound via DNS) reaching an
-// internal-only service such as a cloud metadata endpoint. On success it
-// returns the resolved IP joined with port rather than host again, so the
-// address actually dialed is the one that was validated, not whatever a
-// second, independent resolution might return. Resolution failure fails
-// closed rather than falling through to the dialer's own (unvalidated)
-// resolution: a resolver that answers the validating lookup and the
-// dialer's lookup differently -- deliberately, for an attacker-controlled
-// name, or just by transient failure -- must not be able to use that gap
-// to reach an address that was never checked.
-func resolveSafeAddr(ctx context.Context, host, port string) (addr string, ok bool) {
+// validatedDialAddrs returns the addresses handle should dial for host:port,
+// or a non-empty block reason if the target is not permitted.
+//
+// When BlockPrivateIPs is set, or denyListIPs is populated, a hostname
+// target is resolved once (via p.ipResolver, bounded by dialTimeout) and
+// every returned address is checked before any dial. The proxy then dials
+// those validated IPs rather than the original hostname, so a second,
+// independent lookup at dial time cannot slip through an address that was
+// never checked (DNS rebinding / TOCTOU). Resolution failure fails closed
+// rather than falling through to the dialer's own unvalidated lookup.
+//
+// If neither check is active, a hostname is returned unchanged and the
+// dialer's own resolver is used, matching the historical unrestricted path.
+func (p *Proxy) validatedDialAddrs(host, port string) (addrs []string, blockReason string) {
+	checkDenyIP := p.denyListIPsActive()
+	checkPrivate := p.blockPrivateIPs
+
 	if ip := net.ParseIP(host); ip != nil {
-		if isDisallowedIP(ip) {
-			return "", false
+		if checkDenyIP && p.matchesDenyListIP(host) {
+			return nil, "connect_denylist_ip"
 		}
-		return net.JoinHostPort(host, port), true
+		if checkPrivate && isDisallowedIP(ip) {
+			return nil, "private_ip"
+		}
+		return []string{net.JoinHostPort(host, port)}, ""
 	}
 
-	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-	if err != nil || len(addrs) == 0 {
-		return "", false
+	if !checkPrivate && !checkDenyIP {
+		return []string{net.JoinHostPort(host, port)}, ""
 	}
-	for _, a := range addrs {
-		if isDisallowedIP(a.IP) {
-			return "", false
+
+	ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
+	defer cancel()
+	resolved, err := p.ipResolver.LookupIPAddr(ctx, host)
+	if err != nil || len(resolved) == 0 {
+		if checkPrivate {
+			return nil, "private_ip"
 		}
+		return nil, "resolve_failed"
 	}
-	return net.JoinHostPort(addrs[0].IP.String(), port), true
+
+	addrs = make([]string, 0, len(resolved))
+	for _, a := range resolved {
+		if a.IP == nil {
+			if checkPrivate {
+				return nil, "private_ip"
+			}
+			return nil, "resolve_failed"
+		}
+		if checkDenyIP && p.ipOnDenyList(a.IP) {
+			return nil, "connect_denylist_ip"
+		}
+		if checkPrivate && isDisallowedIP(a.IP) {
+			return nil, "private_ip"
+		}
+		addrs = append(addrs, net.JoinHostPort(a.IP.String(), port))
+	}
+	return addrs, ""
+}
+
+// denyListIPsActive reports whether resolved denylist-IP matching is in
+// effect. denyListIPs stays nil until ResolveDenyListIPs has completed its
+// startup resolution pass.
+func (p *Proxy) denyListIPsActive() bool {
+	p.denyListIPsMu.RLock()
+	defer p.denyListIPsMu.RUnlock()
+	return p.denyListIPs != nil
+}
+
+// ipOnDenyList reports whether ip is in the currently-resolved denylist
+// set, canonicalizing via matchesDenyListIP so an IPv4-mapped or otherwise
+// alternate textual form still matches.
+func (p *Proxy) ipOnDenyList(ip net.IP) bool {
+	return p.matchesDenyListIP(ip.String())
+}
+
+// dialAny tries each address in order until one connects or timeout is
+// exhausted. timeout is an overall budget: a failed attempt consumes part
+// of it, and the next address is tried with whatever remains. Callers pass
+// already-validated IP:port addresses (or a single host:port when no
+// validation lookup was required).
+func dialAny(addrs []string, timeout time.Duration) (net.Conn, error) {
+	deadline := time.Now().Add(timeout)
+	var lastErr error
+	for _, addr := range addrs {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
+		}
+		conn, err := net.DialTimeout("tcp", addr, remaining)
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no addresses to dial")
+	}
+	return nil, lastErr
 }
 
 // extraDisallowedCIDRs covers ranges net.IP's own IsPrivate/IsLoopback/
@@ -305,13 +384,29 @@ func resolveSafeAddr(ctx context.Context, host, port string) (addr string, ok bo
 // control"). Shared address space (100.64.0.0/10, RFC 6598) is the gap that
 // matters most in practice -- it's what carrier-grade NAT and overlay
 // networks like Tailscale use, so an internal-only gateway can live there
-// on a network this guard is meant to protect. The other two are lower
-// stakes but equally uncovered: benchmark-testing space (RFC 2544) and the
-// still-reserved 240.0.0.0/4.
+// on a network this guard is meant to protect. The rest are equally
+// uncovered by those helpers:
+//   - 0.0.0.0/8 ("this network", RFC 1122): IsUnspecified only matches
+//     0.0.0.0 itself, but Linux routes the rest of 0.0.0.0/8 locally
+//     (e.g. 0.1.2.3), so it is as reachable as loopback from this host.
+//   - 255.255.255.255/32: IPv4 limited broadcast.
+//   - 198.18.0.0/15: RFC 2544 benchmark testing.
+//   - 240.0.0.0/4: still reserved for future use.
+//   - 64:ff9b:1::/48: RFC 8215 local-use NAT64, distinct from the
+//     well-known 64:ff9b::/96 prefix unwrapped below.
+//   - fec0::/10: deprecated IPv6 site-local (RFC 3879); IsPrivate covers
+//     unique-local fc00::/7 and IsLinkLocalUnicast covers fe80::/10, but
+//     not this range.
+//   - 100::/64: RFC 6666 discard-only prefix.
 var extraDisallowedCIDRs = []*net.IPNet{
+	mustCIDR("0.0.0.0/8"),
 	mustCIDR("100.64.0.0/10"),
 	mustCIDR("198.18.0.0/15"),
 	mustCIDR("240.0.0.0/4"),
+	mustCIDR("255.255.255.255/32"),
+	mustCIDR("64:ff9b:1::/48"),
+	mustCIDR("fec0::/10"),
+	mustCIDR("100::/64"),
 }
 
 func mustCIDR(s string) *net.IPNet {
@@ -326,18 +421,22 @@ func mustCIDR(s string) *net.IPNet {
 // address net.IP's own checks don't look inside: an address in one of
 // these can look like ordinary global-unicast IPv6 while actually routing
 // to whatever IPv4 address (private, CGNAT, loopback...) is encoded in its
-// low bits. All three prefixes are reserved exclusively for this purpose
-// (IANA special-purpose registries), so matching one is never a false
-// positive. Teredo's embedded client address is additionally obfuscated by
-// XOR with 0xFFFFFFFF per RFC 4380.
+// low bits. All of these prefixes are reserved exclusively for this
+// purpose (IANA special-purpose registries), so matching one is never a
+// false positive. Teredo's embedded client address is additionally
+// obfuscated by XOR with 0xFFFFFFFF per RFC 4380. IPv4-mapped addresses
+// (::ffff:0:0/96) are already unpacked by net.IP.To4; the deprecated
+// IPv4-compatible form (::/96, RFC 4291) is not, so it is unwrapped here
+// the same way.
 var (
-	sixToFourPrefix = mustCIDR("2002::/16")    // RFC 3056
-	nat64Prefix     = mustCIDR("64:ff9b::/96") // RFC 6052 well-known prefix
-	teredoPrefix    = mustCIDR("2001::/32")    // RFC 4380
+	sixToFourPrefix      = mustCIDR("2002::/16")    // RFC 3056
+	nat64Prefix          = mustCIDR("64:ff9b::/96") // RFC 6052 well-known prefix
+	teredoPrefix         = mustCIDR("2001::/32")    // RFC 4380
+	ipv4CompatiblePrefix = mustCIDR("::/96")        // RFC 4291, deprecated
 )
 
-// embeddedIPv4 extracts the IPv4 address encoded in a 6to4, NAT64, or
-// Teredo IPv6 address, or nil if ip is none of those.
+// embeddedIPv4 extracts the IPv4 address encoded in a 6to4, NAT64, Teredo,
+// or IPv4-compatible IPv6 address, or nil if ip is none of those.
 func embeddedIPv4(ip net.IP) net.IP {
 	ip16 := ip.To16()
 	if ip16 == nil || ip.To4() != nil {
@@ -350,6 +449,8 @@ func embeddedIPv4(ip net.IP) net.IP {
 		return net.IPv4(ip16[12], ip16[13], ip16[14], ip16[15])
 	case teredoPrefix.Contains(ip16):
 		return net.IPv4(ip16[12]^0xFF, ip16[13]^0xFF, ip16[14]^0xFF, ip16[15]^0xFF)
+	case ipv4CompatiblePrefix.Contains(ip16):
+		return net.IPv4(ip16[12], ip16[13], ip16[14], ip16[15])
 	default:
 		return nil
 	}
@@ -465,8 +566,9 @@ func evaluate(f filter.Filter, host string) filter.Decision {
 // written differently) still matches — is one of denyList's hostnames'
 // currently-resolved IP addresses. Always false if ResolveDenyListIPs
 // wasn't configured (denyListIPs stays nil) or host isn't an IP literal at
-// all (a hostname target is already covered by the denyList.Contains check
-// in the caller).
+// all. A hostname target is checked separately, after resolution, in
+// validatedDialAddrs: matching only the CONNECT request's host string
+// would miss a DNS alias that resolves to a denylisted address.
 func (p *Proxy) matchesDenyListIP(host string) bool {
 	ip := net.ParseIP(host)
 	if ip == nil {
