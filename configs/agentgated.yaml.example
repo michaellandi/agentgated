@@ -95,11 +95,11 @@ connect_allowed_ports: ["443"]
 connect_denylist_file: /etc/agentgated/connect-denylist.txt
 
 # Reject a CONNECT target that resolves to a loopback, link-local (this
-# includes a cloud metadata endpoint like 169.254.169.254), private, or
-# unspecified address — regardless of filter_mode or any allow list. The
-# resolved address is validated once and dialed directly, not re-resolved,
-# so a DNS answer that changes between the check and the dial can't slip a
-# disallowed address through.
+# includes a cloud metadata endpoint like 169.254.169.254), private,
+# unspecified, or other non-global address — regardless of filter_mode or
+# any allow list. Every resolved address is validated once and those IPs
+# are dialed directly, not re-resolved, so a DNS answer that changes
+# between the check and the dial can't slip a disallowed address through.
 connect_block_private_ips: true
 
 # Close a CONNECT tunnel after this long with no data in either direction,

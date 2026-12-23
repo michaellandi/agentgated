@@ -71,15 +71,17 @@ type Config struct {
 
 	// ConnectDenyListResolveIPs additionally resolves each
 	// ConnectDenyListFile hostname to its current IP addresses and blocks a
-	// CONNECT target matching one of them directly, on top of the hostname
-	// match above. Without this, ConnectDenyListFile's "regardless of
-	// filter_mode" guarantee holds only for a target given by hostname — an
-	// agent that already knows (or hardcodes) a listed resolver's IP
-	// address, e.g. 1.1.1.1 for cloudflare-dns.com, can CONNECT to it
-	// directly and the hostname-only list never sees a name to match
-	// against. This closes that specific gap for whatever's already on the
-	// list; it can't protect against a resolver that was never listed in
-	// the first place — no denylist can.
+	// CONNECT target matching one of them, on top of the hostname match
+	// above. Without this, ConnectDenyListFile's "regardless of
+	// filter_mode" guarantee holds only for a target given by the listed
+	// hostname — an agent that already knows (or hardcodes) a listed
+	// resolver's IP address, e.g. 1.1.1.1 for cloudflare-dns.com, or that
+	// CONNECTs to a different hostname that resolves to that same address,
+	// never hits the hostname-only list. Matching covers both a raw-IP
+	// target and a hostname target whose resolved addresses land on the
+	// set. This closes those gaps for whatever's already on the list; it
+	// can't protect against a resolver that was never listed in the first
+	// place — no denylist can.
 	ConnectDenyListResolveIPs bool `yaml:"connect_denylist_resolve_ips"`
 
 	// ConnectDenyListIPRefreshInterval controls how often
