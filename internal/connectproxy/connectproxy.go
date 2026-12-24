@@ -87,8 +87,16 @@ type Proxy struct {
 	// against the same hosts denyList blocks by name — whether the client
 	// sent the raw IP or a hostname that resolves to it.
 	// nil (and left nil) when ResolveDenyListIPs is false.
+	//
+	// denyListHostIPs is the last successfully resolved address set for
+	// each denylist hostname. A refresh that fails to look a hostname up
+	// (or gets no usable addresses) keeps that hostname's cached IPs, so
+	// IP-based blocking does not fail open on a transient DNS error.
+	// Hostnames removed from denyList are pruned on the next refresh.
 	denyListIPsMu     sync.RWMutex
 	denyListIPs       *filter.List
+	denyListHostIPs   map[string][]string
+	denyListRefreshMu sync.Mutex
 	ipResolver        IPResolver
 	ipRefreshInterval time.Duration
 }
@@ -150,34 +158,98 @@ func (p *Proxy) refreshDenyListIPsLoop(ctx context.Context) {
 	}
 }
 
-// refreshDenyListIPs resolves every denyList hostname and swaps the result
-// into denyListIPs. A hostname that fails to resolve this cycle is simply
-// left out of the new set rather than aborting the whole refresh — it's
-// still covered by the hostname-based denyList check either way, so this
-// only means its IP form goes unprotected until a later cycle succeeds,
-// never that a refresh failure blanks out IPs that resolved fine.
+// refreshDenyListIPs resolves every denyList hostname and rebuilds
+// denyListIPs from the per-host last-known-good cache. A hostname that
+// resolves to one or more usable addresses updates its cache entry. A
+// hostname whose lookup fails, or whose answer contains no usable
+// addresses, keeps the IPs from its last successful lookup so a transient
+// DNS error cannot drop that host's IP-based blocking. Hostnames no
+// longer present on denyList (for example after a SIGHUP reload of
+// connect_denylist_file) are pruned so a removed entry does not stay
+// blocked by address forever. The hostname-based denyList check still
+// covers a listed name even when that name has never resolved.
 func (p *Proxy) refreshDenyListIPs(ctx context.Context) {
-	var ips []string
+	p.denyListRefreshMu.Lock()
+	defer p.denyListRefreshMu.Unlock()
+
+	hosts := p.denyList.Entries()
+	fresh := make(map[string][]string, len(hosts))
 	failed := 0
-	for _, host := range p.denyList.Entries() {
+	empty := 0
+	for _, host := range hosts {
 		addrs, err := p.ipResolver.LookupIPAddr(ctx, host)
 		if err != nil {
 			failed++
 			continue
 		}
-		for _, a := range addrs {
-			ips = append(ips, a.IP.String())
+		ips := usableLookupIPs(addrs)
+		if len(ips) == 0 {
+			// LookupIPAddr normally returns an error when a name has no
+			// addresses, but a resolver that yields an empty (or all-nil)
+			// answer with a nil error is treated like a failed lookup:
+			// replacing last-known-good IPs with nothing would fail open.
+			empty++
+			continue
 		}
+		fresh[host] = ips
+	}
+
+	// Re-read after the lookups so a concurrent SIGHUP reload that added
+	// or removed hostnames is reflected in the set we publish, rather than
+	// the snapshot we started resolving.
+	current := p.denyList.Entries()
+	currentSet := make(map[string]struct{}, len(current))
+	for _, host := range current {
+		currentSet[host] = struct{}{}
 	}
 
 	p.denyListIPsMu.Lock()
+	if p.denyListHostIPs == nil {
+		p.denyListHostIPs = make(map[string][]string, len(current))
+	}
+	for host := range p.denyListHostIPs {
+		if _, ok := currentSet[host]; !ok {
+			delete(p.denyListHostIPs, host)
+		}
+	}
+	retained := 0
+	for _, host := range current {
+		if ips, ok := fresh[host]; ok {
+			p.denyListHostIPs[host] = ips
+			continue
+		}
+		if _, ok := p.denyListHostIPs[host]; ok {
+			retained++
+		}
+	}
+	var ips []string
+	for _, hostIPs := range p.denyListHostIPs {
+		ips = append(ips, hostIPs...)
+	}
 	p.denyListIPs = filter.NewList(ips)
 	p.denyListIPsMu.Unlock()
 
 	if p.logger != nil {
 		p.logger.Info("resolved connect_denylist_file for IP-based blocking",
-			"hostnames", p.denyList.Len(), "resolved_ips", len(ips), "hostnames_failed", failed)
+			"hostnames", len(current),
+			"resolved_ips", len(ips),
+			"hostnames_failed", failed,
+			"hostnames_empty", empty,
+			"hostnames_retained_cached", retained)
 	}
+}
+
+// usableLookupIPs returns the textual form of every non-nil address in
+// addrs. A nil IP is skipped rather than recorded as "<nil>".
+func usableLookupIPs(addrs []net.IPAddr) []string {
+	ips := make([]string, 0, len(addrs))
+	for _, a := range addrs {
+		if a.IP == nil {
+			continue
+		}
+		ips = append(ips, a.IP.String())
+	}
+	return ips
 }
 
 // ListenAndServe listens for TCP connections on addr and serves them until
