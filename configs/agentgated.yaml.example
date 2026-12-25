@@ -4,7 +4,8 @@
 # Address to listen on for DNS queries (UDP and TCP).
 dns_listen: ":53"
 
-# Upstream resolver to forward permitted DNS queries to.
+# Upstream resolver to forward permitted DNS queries to. Queries are sent
+# over the same transport the client used (UDP or TCP).
 dns_upstream: "1.1.1.1:53"
 
 # Filtering mode, applied to both DNS queries and CONNECT targets:
@@ -68,6 +69,7 @@ dns_blocked_ip: "0.0.0.0"
 # dns_cache_max_ttl. dns_cache_max_entries bounds how many responses are
 # retained; expired entries are dropped on lookup, and the oldest remaining
 # entry is evicted when the cache is full. 0 uses the default of 10000.
+# Truncated (TC=1) responses are not cached.
 dns_cache: true
 dns_cache_max_ttl: 1h
 dns_cache_max_entries: 10000
