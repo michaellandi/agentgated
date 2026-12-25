@@ -27,7 +27,8 @@ through "harmless" DNS lookups or HTTP requests.
   which ports a target may use, always blocks hosts on a built-in denylist
   (seeded with known DNS-over-HTTPS/DNS-over-TLS resolvers) regardless of
   any allow list — including by resolved IP, whether the client sent the
-  address or a hostname that resolves to it — rejects a target that
+  address or a hostname that resolves to it, keeping last-known-good
+  addresses if a later lookup fails — rejects a target that
   resolves to an internal-only address (loopback, link-local/cloud-metadata,
   private, shared/CGNAT, or other non-global space), and bounds how long
   any tunnel can stay open
@@ -225,7 +226,7 @@ options:
 | `connect_allowed_ports` | `["443"]` | Ports a CONNECT target may use; empty means unrestricted |
 | `connect_denylist_file` | `/etc/agentgated/connect-denylist.txt` | Hostnames a CONNECT target is always blocked against, regardless of `filter_mode` or any allow list — see [Security model and known limitations](#security-model-and-known-limitations) |
 | `connect_denylist_resolve_ips` | `true` | Also resolve `connect_denylist_file`'s hostnames to IPs and block a CONNECT target matching one — a raw IP, or a hostname that resolves to one of those addresses |
-| `connect_denylist_ip_refresh_interval` | `10m` | How often `connect_denylist_resolve_ips` re-resolves; independent of when the file itself is reloaded |
+| `connect_denylist_ip_refresh_interval` | `10m` | How often `connect_denylist_resolve_ips` re-resolves; independent of when the file itself is reloaded. A hostname whose lookup fails keeps its last successfully resolved IPs, so a transient DNS error does not drop IP-based blocking |
 | `connect_block_private_ips` | `true` | Reject a CONNECT target resolving to a loopback/link-local/private/unspecified address, regardless of policy |
 | `connect_idle_timeout` | `5m` | Close a CONNECT tunnel after this long with no data in either direction; `0` disables it |
 | `connect_max_duration` | `1h` | Close a CONNECT tunnel after this long regardless of activity; `0` disables it |
@@ -353,10 +354,16 @@ policy (see the `connect_*` options above):
   given as a raw IP and to a hostname target whose resolved addresses land
   on the set (for example a DNS alias pointing at a listed resolver). The
   hostname is resolved once and the validated address is dialed directly,
-  so a later lookup cannot swap in a denylisted IP. Neither form makes the
-  list exhaustive — a resolver that was never added can't be blocked by
-  name or by address — only that whatever *is* listed is blocked either
-  way it's reached.
+  so a later lookup cannot swap in a denylisted IP. Each refresh keeps a
+  per-hostname last-known-good address set: if a listed name fails to
+  resolve (or returns no usable addresses), its previously resolved IPs
+  stay blocked rather than dropping out of the set, matching the
+  last-known-good fallback used for list reloads and tenant policy
+  refresh. A hostname removed from `connect_denylist_file` is pruned on
+  the next refresh so its old addresses do not stay blocked forever.
+  Neither form makes the list exhaustive — a resolver that was never
+  added can't be blocked by name or by address — only that whatever *is*
+  listed is blocked either way it's reached.
 - **Private/internal-address blocking.** `connect_block_private_ips`
   (default `true`) rejects a target resolving to a loopback, link-local
   (including a cloud metadata endpoint like `169.254.169.254`), private,
@@ -409,7 +416,7 @@ port and address you meant to trust it on.
 
 ## Hardening history
 
-Five rounds of review since the CONNECT proxy landed, each closing a real
+Several rounds of review since the CONNECT proxy landed, each closing a real
 bypass rather than a hypothetical one — kept here instead of buried in
 commit messages, because for a security tool "here's what we found and
 fixed" is signal, not noise:
@@ -464,6 +471,14 @@ fixed" is signal, not noise:
    those validated IPs (falling back across them if the first is
    unreachable) rather than looking the name up again. The private-IP
    guard also now rejects `0.0.0.0/8`, `64:ff9b:1::/48`, and `fec0::/10`.
+8. **A denylist IP refresh that failed open on lookup errors.** Periodic
+   re-resolution rebuilt the blocked-IP set from only the hostnames that
+   answered this cycle. A listed DoH/DoT name whose lookup failed — or
+   every name, during a transient upstream DNS outage — dropped out of
+   that set, so a raw-IP CONNECT (or a DNS alias of that address) was
+   allowed until a later refresh succeeded. Refresh now keeps each
+   hostname's last successfully resolved IPs across lookup failures, and
+   prunes a hostname only when it is removed from `connect_denylist_file`.
 
 ## Origins
 

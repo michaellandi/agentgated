@@ -345,6 +345,12 @@ func (f *fakeIPResolver) set(host string, ips ...string) {
 	f.answers[host] = ips
 }
 
+func (f *fakeIPResolver) fail(host string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.answers, host)
+}
+
 func (f *fakeIPResolver) LookupIPAddr(_ context.Context, host string) ([]net.IPAddr, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -792,5 +798,184 @@ func TestNewZeroDenyListIPRefreshIntervalDoesNotPanic(t *testing.T) {
 	_, _, status := connectRequest(t, proxyAddr, "203.0.113.9:443")
 	if status != http.StatusForbidden {
 		t.Fatalf("status = %d, want 403 for the denylisted hostname's resolved IP with refresh interval 0", status)
+	}
+}
+
+func TestConnectDenyListIPRefreshKeepsCachedIPsOnPartialLookupFailure(t *testing.T) {
+	// A listed hostname whose lookup fails on a later refresh must keep
+	// its last-known-good IPs blocked — both as a raw-IP CONNECT target
+	// and as a hostname alias that still resolves to that address —
+	// while other hostnames still pick up freshly resolved IPs.
+	movedFrom := echoServer(t)
+	movedFromIP, movedFromPort, err := net.SplitHostPort(movedFrom)
+	if err != nil {
+		t.Fatalf("split moved-from addr: %v", err)
+	}
+	movedTo := echoServerOn(t, "::1")
+	movedToIP, _, err := net.SplitHostPort(movedTo)
+	if err != nil {
+		t.Fatalf("split moved-to addr: %v", err)
+	}
+
+	const staleIP = "203.0.113.9"
+	resolver := &fakeIPResolver{}
+	resolver.set("doh-a.example", staleIP)
+	resolver.set("doh-b.example", movedFromIP)
+	resolver.set("alias.example", staleIP)
+
+	logger, logs := capturingLogger()
+	proxyAddr, p := startProxyWithLogger(t, filter.Filter{Mode: filter.None}, Options{
+		DenyList:                  filter.NewList([]string{"doh-a.example", "doh-b.example"}),
+		ResolveDenyListIPs:        true,
+		DenyListIPRefreshInterval: 0, // refresh only when the test asks
+		IPResolver:                resolver,
+	}, logger)
+
+	if _, _, status := connectRequest(t, proxyAddr, staleIP+":443"); status != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403 for doh-a.example's IP after the initial refresh", status)
+	}
+	if _, _, status := connectRequest(t, proxyAddr, net.JoinHostPort(movedFromIP, movedFromPort)); status != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403 for doh-b.example's initial IP", status)
+	}
+
+	resolver.fail("doh-a.example")
+	resolver.set("doh-b.example", movedToIP)
+	p.refreshDenyListIPs(context.Background())
+
+	if _, _, status := connectRequest(t, proxyAddr, staleIP+":443"); status != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403 for doh-a.example's last-known-good IP after its lookup failed", status)
+	}
+	if _, _, status := connectRequest(t, proxyAddr, "alias.example:443"); status != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403 for a hostname alias of doh-a.example's cached IP", status)
+	}
+	waitForLogReason(t, logs, "connect_denylist_ip")
+
+	if _, _, status := connectRequest(t, proxyAddr, net.JoinHostPort(movedFromIP, movedFromPort)); status != http.StatusOK {
+		t.Fatalf("status = %d, want 200 for doh-b.example's previous IP after a successful re-resolve", status)
+	}
+	if _, _, status := connectRequest(t, proxyAddr, net.JoinHostPort(movedToIP, "443")); status != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403 for doh-b.example's freshly resolved IP", status)
+	}
+	if !strings.Contains(logs.String(), "hostnames_retained_cached=1") {
+		t.Fatalf("log = %q, want hostnames_retained_cached=1 after a partial lookup failure", logs.String())
+	}
+}
+
+func TestConnectDenyListIPRefreshKeepsCachedIPsOnFullLookupFailure(t *testing.T) {
+	// If every listed hostname fails to resolve, the previously published
+	// IP set must stay in place. Rebuilding from only this cycle's
+	// successes would empty denyListIPs and fail open.
+	resolver := &fakeIPResolver{}
+	resolver.set("doh-a.example", "203.0.113.9")
+	resolver.set("doh-b.example", "203.0.113.10")
+	resolver.set("alias.example", "203.0.113.9")
+
+	logger, logs := capturingLogger()
+	proxyAddr, p := startProxyWithLogger(t, filter.Filter{Mode: filter.None}, Options{
+		DenyList:                  filter.NewList([]string{"doh-a.example", "doh-b.example"}),
+		ResolveDenyListIPs:        true,
+		DenyListIPRefreshInterval: 0,
+		IPResolver:                resolver,
+	}, logger)
+
+	resolver.fail("doh-a.example")
+	resolver.fail("doh-b.example")
+	p.refreshDenyListIPs(context.Background())
+
+	for _, target := range []string{"203.0.113.9:443", "203.0.113.10:443", "alias.example:443"} {
+		if _, _, status := connectRequest(t, proxyAddr, target); status != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403 for %s after every denylist lookup failed", status, target)
+		}
+	}
+	waitForLogReason(t, logs, "connect_denylist_ip")
+	if !strings.Contains(logs.String(), "hostnames_retained_cached=2") {
+		t.Fatalf("log = %q, want hostnames_retained_cached=2 after a full lookup failure", logs.String())
+	}
+}
+
+func TestConnectDenyListIPRefreshPrunesRemovedHostname(t *testing.T) {
+	// Removing a hostname from connect_denylist_file (the same in-place
+	// List.Reload a SIGHUP handler performs) must drop that hostname's
+	// cached IPs on the next refresh, so a removed entry does not stay
+	// blocked by connect_denylist_ip forever. A hostname that remains on
+	// the list must keep its IP blocked.
+	removedUpstream := echoServer(t)
+	removedIP, removedPort, err := net.SplitHostPort(removedUpstream)
+	if err != nil {
+		t.Fatalf("split removed upstream addr: %v", err)
+	}
+	keptUpstream := echoServerOn(t, "::1")
+	keptIP, _, err := net.SplitHostPort(keptUpstream)
+	if err != nil {
+		t.Fatalf("split kept upstream addr: %v", err)
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "connect-denylist.txt")
+	if err := os.WriteFile(path, []byte("removed.example\nkept.example\n"), 0o644); err != nil {
+		t.Fatalf("write connect denylist: %v", err)
+	}
+	denyList, err := filter.LoadList(path)
+	if err != nil {
+		t.Fatalf("load connect denylist: %v", err)
+	}
+
+	resolver := &fakeIPResolver{}
+	resolver.set("removed.example", removedIP)
+	resolver.set("kept.example", keptIP)
+	resolver.set("alias.example", removedIP)
+
+	proxyAddr, p := startProxyWithLogger(t, filter.Filter{Mode: filter.None}, Options{
+		DenyList:                  denyList,
+		ResolveDenyListIPs:        true,
+		DenyListIPRefreshInterval: 0,
+		IPResolver:                resolver,
+	}, testLogger())
+
+	if _, _, status := connectRequest(t, proxyAddr, net.JoinHostPort(removedIP, removedPort)); status != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403 for removed.example's IP before the reload", status)
+	}
+	if _, _, status := connectRequest(t, proxyAddr, net.JoinHostPort(keptIP, "443")); status != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403 for kept.example's IP before the reload", status)
+	}
+
+	if err := os.WriteFile(path, []byte("kept.example\n"), 0o644); err != nil {
+		t.Fatalf("rewrite connect denylist: %v", err)
+	}
+	if err := denyList.Reload(path); err != nil {
+		t.Fatalf("reload connect denylist: %v", err)
+	}
+	p.refreshDenyListIPs(context.Background())
+
+	if _, _, status := connectRequest(t, proxyAddr, net.JoinHostPort(removedIP, removedPort)); status != http.StatusOK {
+		t.Fatalf("status = %d, want 200 for the removed hostname's former IP after reload+refresh", status)
+	}
+	if _, _, status := connectRequest(t, proxyAddr, net.JoinHostPort("alias.example", removedPort)); status != http.StatusOK {
+		t.Fatalf("status = %d, want 200 for an alias of the removed hostname's former IP", status)
+	}
+	if _, _, status := connectRequest(t, proxyAddr, net.JoinHostPort(keptIP, "443")); status != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403 for kept.example's IP after the other hostname was removed", status)
+	}
+}
+
+func TestConnectDenyListIPRefreshKeepsCachedIPsOnEmptyAnswer(t *testing.T) {
+	// An empty successful answer is treated like a failed lookup: wiping
+	// last-known-good IPs because this cycle returned nothing would fail
+	// open the same way a DNS error used to.
+	resolver := &fakeIPResolver{}
+	resolver.set("doh.example", "203.0.113.9")
+
+	proxyAddr, p := startProxyWithLogger(t, filter.Filter{Mode: filter.None}, Options{
+		DenyList:                  filter.NewList([]string{"doh.example"}),
+		ResolveDenyListIPs:        true,
+		DenyListIPRefreshInterval: 0,
+		IPResolver:                resolver,
+	}, testLogger())
+
+	resolver.set("doh.example") // empty answer, nil error
+	p.refreshDenyListIPs(context.Background())
+
+	if _, _, status := connectRequest(t, proxyAddr, "203.0.113.9:443"); status != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403 for the last-known-good IP after an empty lookup answer", status)
 	}
 }

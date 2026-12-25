@@ -87,7 +87,9 @@ type Config struct {
 	// ConnectDenyListIPRefreshInterval controls how often
 	// ConnectDenyListResolveIPs re-resolves ConnectDenyListFile's hostnames,
 	// independent of when the file itself is reloaded (a provider's IP can
-	// change without the hostname list changing). Ignored if
+	// change without the hostname list changing). A hostname whose lookup
+	// fails keeps its last successfully resolved IPs, so a transient DNS
+	// error does not drop IP-based blocking. Ignored if
 	// ConnectDenyListResolveIPs is false.
 	ConnectDenyListIPRefreshInterval time.Duration `yaml:"connect_denylist_ip_refresh_interval"`
 
