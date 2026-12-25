@@ -19,8 +19,10 @@ through "harmless" DNS lookups or HTTP requests.
 
 ## Features
 
-- Transparent DNS proxy — forwards queries to an upstream resolver over UDP
-  and TCP
+- Transparent DNS proxy — forwards queries to an upstream resolver over the
+  same transport the client used (UDP or TCP). UDP answers that exceed the
+  client's payload size are truncated (TC=1) so stub resolvers can retry
+  over TCP
 - HTTP CONNECT tunnel proxy — filters by the tunnel's target hostname using
   the same allow/deny list as DNS, then relays bytes opaquely (no TLS
   termination). Independent of that hostname policy, it also: restricts
@@ -40,7 +42,8 @@ through "harmless" DNS lookups or HTTP requests.
   background with fail-safe fallback to the last-known-good list
 - Configurable redirect IP for blocked A queries, or NXDOMAIN
 - In-memory response cache honoring upstream TTLs, capped at a configurable
-  maximum lifetime and a configurable maximum number of entries
+  maximum lifetime and a configurable maximum number of entries. Truncated
+  (TC=1) responses are not cached
 - Structured per-query and per-connection logging to stdout or a log file
 - Single static binary, no runtime dependencies
 
@@ -479,6 +482,15 @@ fixed" is signal, not noise:
    allowed until a later refresh succeeded. Refresh now keeps each
    hostname's last successfully resolved IPs across lookup failures, and
    prunes a hostname only when it is removed from `connect_denylist_file`.
+9. **DNS TCP queries forwarded over UDP, and truncated answers cached.**
+   The daemon listened on UDP and TCP, but every upstream exchange used a
+   default UDP client, so a stub that retried a large answer over TCP
+   still got a UDP lookup (and often another truncated reply). Truncated
+   UDP responses with answers were also cached, so the TCP retry could
+   be served the same incomplete message. Incoming queries are now
+   forwarded on the client's transport, truncated responses are never
+   cached, and a UDP cache hit that exceeds the client's payload size
+   (512 bytes, or EDNS0 UDPSize when larger) is truncated with TC=1.
 
 ## Origins
 

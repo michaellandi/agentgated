@@ -230,6 +230,34 @@ func TestZeroTTLAndEmptyAnswerAreNotCached(t *testing.T) {
 	}
 }
 
+func TestSetSkipsTruncatedAndNil(t *testing.T) {
+	c, _ := testCache(t, time.Hour, 10)
+	q := question("example.com.", dns.TypeA, dns.ClassINET)
+
+	c.Set(q, nil)
+	if c.Len() != 0 {
+		t.Fatalf("Len() = %d after Set(nil), want 0", c.Len())
+	}
+	if _, ok := c.Get(q); ok {
+		t.Fatal("cached a nil message")
+	}
+
+	truncated := aResponse("example.com.", 60, "1.2.3.4")
+	truncated.Truncated = true
+	c.Set(q, truncated)
+	if c.Len() != 0 {
+		t.Fatalf("Len() = %d after truncated Set, want 0", c.Len())
+	}
+	if _, ok := c.Get(q); ok {
+		t.Fatal("cached a truncated response with answers and a non-zero TTL")
+	}
+
+	c.Set(q, aResponse("example.com.", 60, "1.2.3.4"))
+	if _, ok := c.Get(q); !ok {
+		t.Fatal("full response was not cached after skipping truncated/nil")
+	}
+}
+
 func TestGetReturnsIndependentCopy(t *testing.T) {
 	c, _ := testCache(t, time.Hour, 10)
 	q := question("example.com.", dns.TypeA, dns.ClassINET)

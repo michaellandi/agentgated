@@ -89,10 +89,14 @@ func (c *Cache) Get(q dns.Question) (*dns.Msg, bool) {
 }
 
 // Set stores a copy of msg for q, using the minimum answer TTL (capped at
-// maxTTL) as the entry's lifetime. Responses with no answer records, or a
-// zero TTL, are not cached. When the cache is at capacity, expired entries
-// are swept first and the oldest remaining entry is evicted if needed.
+// maxTTL) as the entry's lifetime. Nil messages, truncated (TC=1)
+// responses, responses with no answer records, or a zero TTL are not
+// cached. When the cache is at capacity, expired entries are swept first
+// and the oldest remaining entry is evicted if needed.
 func (c *Cache) Set(q dns.Question, msg *dns.Msg) {
+	if msg == nil || msg.Truncated {
+		return
+	}
 	ttl := minTTL(msg)
 	if ttl <= 0 {
 		return
