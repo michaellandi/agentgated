@@ -12,10 +12,10 @@ IP can't bypass policy by skipping resolution and data can't be exfiltrated
 through DNS.
 
 Every query and connection is logged (name, type, client, allow/block
-decision, and whether it was served from cache or upstream), which is
-deliberate: this is step one toward using agentgated to spot data
-exfiltration attempts by misbehaving or compromised agents tunneling data out
-through "harmless" DNS lookups or HTTP requests.
+decision, and whether it was served from cache or upstream). DNS queries
+are also scored with observe-only exfiltration heuristics (entropy, length,
+per-client unique-name bursts, and beaconing); matches are logged as
+warnings and never change resolution or allow/deny decisions.
 
 ## Features
 
@@ -45,12 +45,11 @@ through "harmless" DNS lookups or HTTP requests.
   maximum lifetime and a configurable maximum number of entries. Truncated
   (TC=1) responses are not cached
 - Structured per-query and per-connection logging to stdout or a log file
+- Observe-only DNS exfiltration heuristics: Shannon entropy on subdomain
+  labels, suspiciously long query names or labels, per-client unique-name
+  bursts, and regular-interval beaconing. Matches emit a structured
+  `dns exfiltration anomaly` warning and never block or rewrite a query
 - Single static binary, no runtime dependencies
-
-### Planned
-
-- Exfiltration heuristics (entropy scoring on query names, per-client
-  rate/beaconing anomalies) built on top of the existing query log
 
 ## Requirements
 
@@ -224,6 +223,19 @@ options:
 | `dns_cache` | `true` | Enable in-memory DNS response caching |
 | `dns_cache_max_ttl` | `1h` | Upper bound on cached DNS entry lifetime |
 | `dns_cache_max_entries` | `10000` | Maximum number of cached DNS responses; expired entries are dropped on lookup, and the oldest remaining entry is evicted when the cache is full |
+| `dns_exfil` | `true` | Enable observe-only DNS exfiltration heuristics; matches are logged and never change resolution or policy |
+| `dns_exfil_entropy_threshold` | `3.5` | Minimum Shannon entropy (bits/character) on a scored subdomain label |
+| `dns_exfil_min_label_length` | `16` | Shortest subdomain label considered for entropy scoring; registrable/base tail labels are skipped |
+| `dns_exfil_max_query_length` | `100` | Query-name length above which a name is scored as suspiciously long |
+| `dns_exfil_max_label_length` | `45` | Single-label length above which a name is scored as having a suspiciously long label |
+| `dns_exfil_unique_window` | `1m` | Sliding window for per-client unique query-name counts |
+| `dns_exfil_unique_threshold` | `50` | Distinct query names from one client inside `dns_exfil_unique_window` that trigger a unique-burst warning |
+| `dns_exfil_beacon_window` | `10m` | Window of recent timestamps used for per-client beaconing detection |
+| `dns_exfil_beacon_min_samples` | `8` | Minimum timestamps to the same base domain before beaconing is scored |
+| `dns_exfil_beacon_max_cv` | `0.2` | Maximum inter-arrival coefficient of variation treated as regular-interval beaconing |
+| `dns_exfil_max_clients` | `1024` | Maximum clients tracked by the detector; the oldest client is evicted when full |
+| `dns_exfil_max_names_per_client` | `256` | Maximum unique names and beacon domains stored per client |
+| `dns_exfil_max_timestamps` | `16` | Maximum recent timestamps stored per client and base domain |
 | `log_path` | *(empty)* | Log file path; empty logs to stdout |
 | `connect_listen` | *(empty)* | Address for the HTTP CONNECT proxy, e.g. `:3128`; empty disables it |
 | `connect_allowed_ports` | `["443"]` | Ports a CONNECT target may use; empty means unrestricted |
@@ -239,8 +251,8 @@ options:
 | `policy_fetch_timeout` | `10s` | Timeout for a single policy fetch |
 
 Restart the daemon after changing any other config field (`filter_mode`,
-a listen address, `connect_allowed_ports`, ...) — those are read once at
-startup. `allowlist_file`, `denylist_file`, and `connect_denylist_file` can
+a listen address, `connect_allowed_ports`, `dns_exfil_*`, ...) — those are
+read once at startup. `allowlist_file`, `denylist_file`, and `connect_denylist_file` can
 instead be reloaded live: send the process `SIGHUP` and each is re-read
 from disk and swapped in, without dropping in-flight DNS/CONNECT traffic —
 mirroring `squid -k reconfigure`. A file that fails to read is skipped,
@@ -397,9 +409,10 @@ neither proxy inspects content once a target is fully permitted.
 - **DNS tunneling to a permitted domain.** Suffix matching says nothing
   about the labels *under* an allowed/non-denied domain, so an agent can
   encode data into query names like `<data>.api.anthropic.com` and have it
-  leave via every DNS query, regardless of what the response is. This is
-  the gap the planned exfiltration heuristics (entropy/beaconing analysis
-  on the query log) are meant to eventually close.
+  leave via every DNS query, regardless of what the response is. The
+  observe-only `dns_exfil_*` heuristics score those names (entropy, length,
+  unique-name bursts, beaconing) and log a warning, but they do not block
+  the query: a permitted name still resolves.
 - **CONNECT tunnels are byte-blind once a target clears every check above**
   (host, port, not on the built-in denylist, not a disallowed IP). Within
   those bounds, an agent can still send arbitrary HTTP request bodies,
