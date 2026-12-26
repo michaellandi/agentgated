@@ -47,8 +47,56 @@ type Config struct {
 	DNSCache           bool          `yaml:"dns_cache"`
 	DNSCacheMaxTTL     time.Duration `yaml:"dns_cache_max_ttl"`
 	DNSCacheMaxEntries int           `yaml:"dns_cache_max_entries"`
-	LogPath            string        `yaml:"log_path"`
-	ConnectListen      string        `yaml:"connect_listen"`
+
+	// DNSExfil enables observe-only DNS exfiltration heuristics. Detected
+	// anomalies are logged; queries are never blocked or rewritten because
+	// of a heuristic match.
+	DNSExfil bool `yaml:"dns_exfil"`
+
+	// DNSExfilEntropyThreshold is the minimum Shannon entropy (bits per
+	// character) on a subdomain label of at least DNSExfilMinLabelLength
+	// that is scored as high-entropy. Registrable/base tail labels are
+	// skipped so ordinary hostnames are not scored.
+	DNSExfilEntropyThreshold float64 `yaml:"dns_exfil_entropy_threshold"`
+
+	// DNSExfilMinLabelLength is the shortest subdomain label considered
+	// for entropy scoring. Shorter labels such as "api" or "us-east-1"
+	// are ignored.
+	DNSExfilMinLabelLength int `yaml:"dns_exfil_min_label_length"`
+
+	// DNSExfilMaxQueryLength is the query-name length, excluding a
+	// trailing dot, above which a query is scored as suspiciously long.
+	DNSExfilMaxQueryLength int `yaml:"dns_exfil_max_query_length"`
+
+	// DNSExfilMaxLabelLength is the single-label length above which a
+	// query is scored as having a suspiciously long label.
+	DNSExfilMaxLabelLength int `yaml:"dns_exfil_max_label_length"`
+
+	// DNSExfilUniqueWindow and DNSExfilUniqueThreshold score a client
+	// that looks up at least DNSExfilUniqueThreshold distinct query
+	// names inside DNSExfilUniqueWindow.
+	DNSExfilUniqueWindow    time.Duration `yaml:"dns_exfil_unique_window"`
+	DNSExfilUniqueThreshold int           `yaml:"dns_exfil_unique_threshold"`
+
+	// DNSExfilBeaconWindow, DNSExfilBeaconMinSamples, and
+	// DNSExfilBeaconMaxCV score a client whose queries to the same base
+	// domain arrive at a regular interval: at least
+	// DNSExfilBeaconMinSamples timestamps inside DNSExfilBeaconWindow
+	// whose inter-arrival coefficient of variation is at most
+	// DNSExfilBeaconMaxCV.
+	DNSExfilBeaconWindow     time.Duration `yaml:"dns_exfil_beacon_window"`
+	DNSExfilBeaconMinSamples int           `yaml:"dns_exfil_beacon_min_samples"`
+	DNSExfilBeaconMaxCV      float64       `yaml:"dns_exfil_beacon_max_cv"`
+
+	// DNSExfilMaxClients, DNSExfilMaxNamesPerClient, and
+	// DNSExfilMaxTimestamps bound detector memory. Oldest clients,
+	// names, and timestamps are evicted when a cap is reached.
+	DNSExfilMaxClients        int `yaml:"dns_exfil_max_clients"`
+	DNSExfilMaxNamesPerClient int `yaml:"dns_exfil_max_names_per_client"`
+	DNSExfilMaxTimestamps     int `yaml:"dns_exfil_max_timestamps"`
+
+	LogPath       string `yaml:"log_path"`
+	ConnectListen string `yaml:"connect_listen"`
 
 	// ConnectAllowedPorts restricts which ports a CONNECT target may use,
 	// independent of the hostname policy. A CONNECT tunnel isn't inspected
@@ -138,6 +186,19 @@ func Default() Config {
 		DNSCache:                         true,
 		DNSCacheMaxTTL:                   time.Hour,
 		DNSCacheMaxEntries:               10000,
+		DNSExfil:                         true,
+		DNSExfilEntropyThreshold:         3.5,
+		DNSExfilMinLabelLength:           16,
+		DNSExfilMaxQueryLength:           100,
+		DNSExfilMaxLabelLength:           45,
+		DNSExfilUniqueWindow:             time.Minute,
+		DNSExfilUniqueThreshold:          50,
+		DNSExfilBeaconWindow:             10 * time.Minute,
+		DNSExfilBeaconMinSamples:         8,
+		DNSExfilBeaconMaxCV:              0.2,
+		DNSExfilMaxClients:               1024,
+		DNSExfilMaxNamesPerClient:        256,
+		DNSExfilMaxTimestamps:            16,
 		PolicyRefreshInterval:            5 * time.Minute,
 		PolicyFetchTimeout:               10 * time.Second,
 		ConnectAllowedPorts:              []string{"443"},
@@ -187,11 +248,93 @@ func (c Config) Validate() error {
 	if c.DNSCacheMaxEntries < 0 {
 		return fmt.Errorf("invalid dns_cache_max_entries %d", c.DNSCacheMaxEntries)
 	}
+	if err := c.validateExfil(); err != nil {
+		return err
+	}
 	for _, p := range c.ConnectAllowedPorts {
 		n, err := strconv.Atoi(p)
 		if err != nil || n < 1 || n > 65535 {
 			return fmt.Errorf("invalid connect_allowed_ports entry %q", p)
 		}
+	}
+	return nil
+}
+
+func (c Config) validateExfil() error {
+	if c.DNSExfilEntropyThreshold < 0 {
+		return fmt.Errorf("invalid dns_exfil_entropy_threshold %v", c.DNSExfilEntropyThreshold)
+	}
+	if c.DNSExfilMinLabelLength < 0 {
+		return fmt.Errorf("invalid dns_exfil_min_label_length %d", c.DNSExfilMinLabelLength)
+	}
+	if c.DNSExfilMaxQueryLength < 0 {
+		return fmt.Errorf("invalid dns_exfil_max_query_length %d", c.DNSExfilMaxQueryLength)
+	}
+	if c.DNSExfilMaxLabelLength < 0 {
+		return fmt.Errorf("invalid dns_exfil_max_label_length %d", c.DNSExfilMaxLabelLength)
+	}
+	if c.DNSExfilUniqueWindow < 0 {
+		return fmt.Errorf("invalid dns_exfil_unique_window %s", c.DNSExfilUniqueWindow)
+	}
+	if c.DNSExfilUniqueThreshold < 0 {
+		return fmt.Errorf("invalid dns_exfil_unique_threshold %d", c.DNSExfilUniqueThreshold)
+	}
+	if c.DNSExfilBeaconWindow < 0 {
+		return fmt.Errorf("invalid dns_exfil_beacon_window %s", c.DNSExfilBeaconWindow)
+	}
+	if c.DNSExfilBeaconMinSamples < 0 {
+		return fmt.Errorf("invalid dns_exfil_beacon_min_samples %d", c.DNSExfilBeaconMinSamples)
+	}
+	if c.DNSExfilBeaconMaxCV < 0 {
+		return fmt.Errorf("invalid dns_exfil_beacon_max_cv %v", c.DNSExfilBeaconMaxCV)
+	}
+	if c.DNSExfilMaxClients < 0 {
+		return fmt.Errorf("invalid dns_exfil_max_clients %d", c.DNSExfilMaxClients)
+	}
+	if c.DNSExfilMaxNamesPerClient < 0 {
+		return fmt.Errorf("invalid dns_exfil_max_names_per_client %d", c.DNSExfilMaxNamesPerClient)
+	}
+	if c.DNSExfilMaxTimestamps < 0 {
+		return fmt.Errorf("invalid dns_exfil_max_timestamps %d", c.DNSExfilMaxTimestamps)
+	}
+	if !c.DNSExfil {
+		return nil
+	}
+	if c.DNSExfilEntropyThreshold <= 0 {
+		return fmt.Errorf("invalid dns_exfil_entropy_threshold %v", c.DNSExfilEntropyThreshold)
+	}
+	if c.DNSExfilMinLabelLength <= 0 {
+		return fmt.Errorf("invalid dns_exfil_min_label_length %d", c.DNSExfilMinLabelLength)
+	}
+	if c.DNSExfilMaxQueryLength <= 0 {
+		return fmt.Errorf("invalid dns_exfil_max_query_length %d", c.DNSExfilMaxQueryLength)
+	}
+	if c.DNSExfilMaxLabelLength <= 0 {
+		return fmt.Errorf("invalid dns_exfil_max_label_length %d", c.DNSExfilMaxLabelLength)
+	}
+	if c.DNSExfilUniqueWindow <= 0 {
+		return fmt.Errorf("invalid dns_exfil_unique_window %s", c.DNSExfilUniqueWindow)
+	}
+	if c.DNSExfilUniqueThreshold <= 0 {
+		return fmt.Errorf("invalid dns_exfil_unique_threshold %d", c.DNSExfilUniqueThreshold)
+	}
+	if c.DNSExfilBeaconWindow <= 0 {
+		return fmt.Errorf("invalid dns_exfil_beacon_window %s", c.DNSExfilBeaconWindow)
+	}
+	if c.DNSExfilBeaconMinSamples < 3 {
+		return fmt.Errorf("invalid dns_exfil_beacon_min_samples %d", c.DNSExfilBeaconMinSamples)
+	}
+	if c.DNSExfilBeaconMaxCV <= 0 {
+		return fmt.Errorf("invalid dns_exfil_beacon_max_cv %v", c.DNSExfilBeaconMaxCV)
+	}
+	if c.DNSExfilMaxClients <= 0 {
+		return fmt.Errorf("invalid dns_exfil_max_clients %d", c.DNSExfilMaxClients)
+	}
+	if c.DNSExfilMaxNamesPerClient <= 0 {
+		return fmt.Errorf("invalid dns_exfil_max_names_per_client %d", c.DNSExfilMaxNamesPerClient)
+	}
+	if c.DNSExfilMaxTimestamps < c.DNSExfilBeaconMinSamples {
+		return fmt.Errorf("invalid dns_exfil_max_timestamps %d", c.DNSExfilMaxTimestamps)
 	}
 	return nil
 }

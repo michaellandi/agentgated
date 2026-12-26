@@ -12,6 +12,7 @@ import (
 
 	"github.com/michaellandi/agentgated/internal/cache"
 	"github.com/michaellandi/agentgated/internal/config"
+	"github.com/michaellandi/agentgated/internal/exfil"
 	"github.com/michaellandi/agentgated/internal/filter"
 	"github.com/michaellandi/agentgated/internal/tenant"
 )
@@ -21,14 +22,16 @@ type Proxy struct {
 	cfg         config.Config
 	resolver    tenant.Resolver
 	cache       *cache.Cache
+	exfil       *exfil.Detector
 	upstreamUDP *dns.Client
 	upstreamTCP *dns.Client
 	logger      *slog.Logger
 }
 
-// New builds a Proxy from its dependencies.
+// New builds a Proxy from its dependencies. When cfg.DNSExfil is false the
+// detector is left nil and query scoring is skipped.
 func New(cfg config.Config, r tenant.Resolver, c *cache.Cache, logger *slog.Logger) *Proxy {
-	return &Proxy{
+	p := &Proxy{
 		cfg:         cfg,
 		resolver:    r,
 		cache:       c,
@@ -36,6 +39,23 @@ func New(cfg config.Config, r tenant.Resolver, c *cache.Cache, logger *slog.Logg
 		upstreamTCP: &dns.Client{Net: "tcp", Timeout: 5 * time.Second},
 		logger:      logger,
 	}
+	if cfg.DNSExfil {
+		p.exfil = exfil.New(exfil.Config{
+			EntropyThreshold:  cfg.DNSExfilEntropyThreshold,
+			MinLabelLength:    cfg.DNSExfilMinLabelLength,
+			MaxQueryLength:    cfg.DNSExfilMaxQueryLength,
+			MaxLabelLength:    cfg.DNSExfilMaxLabelLength,
+			UniqueWindow:      cfg.DNSExfilUniqueWindow,
+			UniqueThreshold:   cfg.DNSExfilUniqueThreshold,
+			BeaconWindow:      cfg.DNSExfilBeaconWindow,
+			BeaconMinSamples:  cfg.DNSExfilBeaconMinSamples,
+			BeaconMaxCV:       cfg.DNSExfilBeaconMaxCV,
+			MaxClients:        cfg.DNSExfilMaxClients,
+			MaxNamesPerClient: cfg.DNSExfilMaxNamesPerClient,
+			MaxTimestamps:     cfg.DNSExfilMaxTimestamps,
+		})
+	}
+	return p
 }
 
 // ServeDNS implements dns.Handler.
@@ -182,9 +202,36 @@ func (p *Proxy) log(q dns.Question, client, decision, source string, start time.
 	if err != nil {
 		attrs = append(attrs, "error", err.Error())
 		p.logger.Warn("query", attrs...)
+		p.checkExfil(q, client, decision)
 		return
 	}
 	p.logger.Info("query", attrs...)
+	p.checkExfil(q, client, decision)
+}
+
+func (p *Proxy) checkExfil(q dns.Question, client, decision string) {
+	if p.exfil == nil {
+		return
+	}
+	finding := p.exfil.Observe(client, q.Name)
+	if !finding.Anomalous() {
+		return
+	}
+	p.logger.Warn("dns exfiltration anomaly",
+		"client", client,
+		"query", q.Name,
+		"qtype", dns.TypeToString[q.Qtype],
+		"decision", decision,
+		"reasons", finding.Reasons,
+		"entropy", finding.Entropy,
+		"entropy_label", finding.EntropyLabel,
+		"query_length", finding.QueryLength,
+		"max_label_length", finding.MaxLabelLength,
+		"unique_count", finding.UniqueCount,
+		"beacon_cv", finding.BeaconCV,
+		"beacon_samples", finding.BeaconSamples,
+		"beacon_interval_ms", finding.BeaconInterval.Milliseconds(),
+	)
 }
 
 func clientAddr(w dns.ResponseWriter) string {
