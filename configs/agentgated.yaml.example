@@ -74,6 +74,46 @@ dns_cache: true
 dns_cache_max_ttl: 1h
 dns_cache_max_entries: 10000
 
+# Observe-only DNS exfiltration heuristics. When enabled (the default),
+# agentgated scores each query and logs a "dns exfiltration anomaly"
+# warning when a heuristic fires. Resolution, caching, and allow/deny
+# decisions are unchanged: a match never blocks or rewrites a query.
+# Set dns_exfil: false to disable scoring entirely.
+dns_exfil: true
+
+# Shannon entropy threshold (bits per character) for subdomain labels.
+# The registrable/base tail (typically the last two labels, or three for
+# names such as example.co.uk) is skipped. Only labels at least
+# dns_exfil_min_label_length characters long are scored, so ordinary
+# hostnames such as api.anthropic.com or s3.us-east-1.amazonaws.com do
+# not match.
+dns_exfil_entropy_threshold: 3.5
+dns_exfil_min_label_length: 16
+
+# Query-name length (excluding a trailing dot) and single-label length
+# above which a name is scored as suspiciously long.
+dns_exfil_max_query_length: 100
+dns_exfil_max_label_length: 45
+
+# Per-client unique-name burst: at least this many distinct query names
+# from one client inside the window.
+dns_exfil_unique_window: 1m
+dns_exfil_unique_threshold: 50
+
+# Per-client beaconing: repeated queries to the same base domain whose
+# inter-arrival times have a low coefficient of variation. At least
+# dns_exfil_beacon_min_samples timestamps must fall inside the window.
+dns_exfil_beacon_window: 10m
+dns_exfil_beacon_min_samples: 8
+dns_exfil_beacon_max_cv: 0.2
+
+# Memory bounds for the detector. Oldest clients, per-client names, and
+# per-domain timestamps are evicted when a cap is reached so a noisy or
+# malicious client cannot grow detector state without bound.
+dns_exfil_max_clients: 1024
+dns_exfil_max_names_per_client: 256
+dns_exfil_max_timestamps: 16
+
 # Path to a log file. Leave empty to log to stdout.
 log_path: ""
 

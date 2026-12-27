@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"log/slog"
@@ -532,6 +533,80 @@ func txtCount(t *testing.T, msg *dns.Msg) int {
 		n++
 	}
 	return n
+}
+
+func TestServeDNSExfilAnomalyIsLoggedAndStillResolves(t *testing.T) {
+	upstream := startUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		resp := new(dns.Msg)
+		resp.SetReply(r)
+		resp.Answer = []dns.RR{&dns.A{
+			Hdr: dns.RR_Header{Name: r.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+			A:   net.ParseIP("1.2.3.4"),
+		}}
+		_ = w.WriteMsg(resp)
+	})
+
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	cfg := config.Config{
+		DNSCache:    false,
+		DNSUpstream: upstream,
+		DNSExfil:    true,
+	}
+	f := filter.Filter{Mode: filter.AllowList, AllowList: loadAllowList(t, "example.com\n")}
+	p := New(cfg, tenant.StaticResolver{Filter: f}, cache.New(time.Hour), logger)
+
+	normal := serve(p, query("api.example.com", dns.TypeA))
+	if normal.Rcode != dns.RcodeSuccess || len(normal.Answer) != 1 {
+		t.Fatalf("normal query rcode=%s answers=%d", dns.RcodeToString[normal.Rcode], len(normal.Answer))
+	}
+	if strings.Contains(logs.String(), "dns exfiltration anomaly") {
+		t.Fatalf("normal hostname logged an exfil anomaly:\n%s", logs.String())
+	}
+
+	tunnel := "7f3a9c2e1b8d4f06a5c7e9b1d3f0a2c4.example.com"
+	resp := serve(p, query(tunnel, dns.TypeA))
+	if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 1 {
+		t.Fatalf("anomalous query rcode=%s answers=%d, want successful resolution", dns.RcodeToString[resp.Rcode], len(resp.Answer))
+	}
+	if resp.Answer[0].(*dns.A).A.String() != "1.2.3.4" {
+		t.Errorf("anomalous query A = %s, want 1.2.3.4", resp.Answer[0].(*dns.A).A)
+	}
+	got := logs.String()
+	if !strings.Contains(got, "dns exfiltration anomaly") {
+		t.Fatalf("missing exfil warning in logs:\n%s", got)
+	}
+	for _, want := range []string{"high_entropy", tunnel, "127.0.0.1", "allow"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("exfil warning missing %q:\n%s", want, got)
+		}
+	}
+}
+
+func TestServeDNSExfilDisabledDoesNotWarn(t *testing.T) {
+	upstream := startUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		resp := new(dns.Msg)
+		resp.SetReply(r)
+		resp.Answer = []dns.RR{&dns.A{
+			Hdr: dns.RR_Header{Name: r.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+			A:   net.ParseIP("1.2.3.4"),
+		}}
+		_ = w.WriteMsg(resp)
+	})
+
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	cfg := config.Config{DNSCache: false, DNSUpstream: upstream, DNSExfil: false}
+	f := filter.Filter{Mode: filter.AllowList, AllowList: loadAllowList(t, "example.com\n")}
+	p := New(cfg, tenant.StaticResolver{Filter: f}, cache.New(time.Hour), logger)
+
+	resp := serve(p, query("7f3a9c2e1b8d4f06a5c7e9b1d3f0a2c4.example.com", dns.TypeA))
+	if resp.Rcode != dns.RcodeSuccess {
+		t.Fatalf("Rcode = %s, want NOERROR", dns.RcodeToString[resp.Rcode])
+	}
+	if strings.Contains(logs.String(), "dns exfiltration anomaly") {
+		t.Fatalf("disabled detector logged an anomaly:\n%s", logs.String())
+	}
 }
 
 func largeTXTAnswer(name string, n, chunk int) []dns.RR {

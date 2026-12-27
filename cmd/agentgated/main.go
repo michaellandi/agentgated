@@ -119,6 +119,7 @@ func run(configPath string, logger *slog.Logger) error {
 		"connect_idle_timeout", cfg.ConnectIdleTimeout,
 		"connect_max_duration", cfg.ConnectMaxDuration,
 		"multi_tenant", cfg.AllowListURLTemplate != "" || cfg.DenyListURLTemplate != "",
+		"dns_exfil", cfg.DNSExfil,
 	)
 
 	go reloadOnSIGHUP(cfg, allowList, denyList, connectDenyList, logger)
