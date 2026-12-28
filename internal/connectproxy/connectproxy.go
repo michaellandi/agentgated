@@ -280,7 +280,13 @@ func (p *Proxy) handle(conn net.Conn) {
 	client := clientAddr(conn)
 
 	conn.SetReadDeadline(time.Now().Add(readHeaderTimeout))
-	req, err := http.ReadRequest(bufio.NewReader(conn))
+	// Keep this reader for the life of the tunnel: it may read past the
+	// end of the request headers, so any tunnel bytes the client sent
+	// together with (or right after) its CONNECT request can already be
+	// sitting in its buffer. Reading the relay from conn directly would
+	// silently drop them.
+	br := bufio.NewReader(conn)
+	req, err := http.ReadRequest(br)
 	if err != nil {
 		return
 	}
@@ -345,7 +351,7 @@ func (p *Proxy) handle(conn net.Conn) {
 	}
 	p.log(client, req.Method, req.Host, "allow", "tunnel", start)
 
-	relay(conn, upstream, p.idleTimeout, p.maxDuration)
+	relay(&bufferedConn{Conn: conn, r: br}, upstream, p.idleTimeout, p.maxDuration)
 }
 
 // validatedDialAddrs returns the addresses handle should dial for host:port,
@@ -542,6 +548,28 @@ func isDisallowedIP(ip net.IP) bool {
 		return isDisallowedIP(embedded)
 	}
 	return false
+}
+
+// bufferedConn is a client connection whose reads come from the
+// bufio.Reader that parsed the CONNECT request, so bytes that reader
+// buffered past the request headers are still delivered to the tunnel.
+// Writes, deadlines, and half-closes go to the underlying connection.
+type bufferedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (c *bufferedConn) Read(b []byte) (int, error) {
+	return c.r.Read(b)
+}
+
+// CloseWrite preserves TCP half-close so the upstream sees EOF when the
+// client is done sending; embedding net.Conn alone would hide it.
+func (c *bufferedConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
 }
 
 // relay copies bytes bidirectionally between a and b until both directions
